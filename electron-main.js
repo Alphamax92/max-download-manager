@@ -197,8 +197,8 @@ if (!gotTheLock) {
     mainWindow = new BrowserWindow({
       width: 1180,
       height: 760,
-      minWidth: 760,
-      minHeight: 500,
+      minWidth: 640,
+      minHeight: 460,
       resizable: true,
       backgroundColor: isLight ? '#F4F5F8' : '#101116',
       autoHideMenuBar: true,
