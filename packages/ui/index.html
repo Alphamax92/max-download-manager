@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MDM - Modern Download Manager</title>
+  <script>
+    try {
+      const t = localStorage.getItem('mdm_theme');
+      if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- Top Application Bar -->
+    <header class="app-header">
+      <div class="header-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="6 4 20 12 6 20 6 4"></polygon>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">MDM</span>
+            <span class="brand-subtitle">Modern Download Manager</span>
+          </div>
+        </div>
+
+        <nav class="top-menu" aria-label="Quick menu">
+          <button type="button" class="top-menu-item" onclick="switchSidebarTab('active')">Downloads</button>
+          <button type="button" class="top-menu-item" onclick="openBatchModal()">Batch</button>
+          <button type="button" class="top-menu-item" onclick="convertPickedTsFile(this)">Convert .ts</button>
+          <button type="button" class="top-menu-item" onclick="openMdmFolder()">Folder</button>
+          <button type="button" class="top-menu-item" id="topOptionsBtn">Options</button>
+        </nav>
+      </div>
+
+      <div class="header-right-group">
+        <div class="list-search-box">
+          <svg class="list-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="text" id="listSearchInput" placeholder="Search in the list" autocomplete="off" spellcheck="false" />
+        </div>
+
+        <button id="themeToggleBtn" type="button" class="btn-icon-toggle" title="Switch light / dark mode" aria-label="Toggle theme">
+          <svg id="themeIconSun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+          <svg id="themeIconMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <button id="openSettingsBtn" type="button" class="btn-header-settings" title="Configure MDM settings" aria-label="Settings">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body: Sidebar + Content Pane -->
+    <div class="app-body">
+
+      <!-- Left Navigation Sidebar -->
+      <aside class="sidebar" aria-label="Download categories">
+        <div class="sidebar-nav" id="categoryTabs">
+          <div class="nav-group">
+            <button class="nav-item nav-group-header tab" data-tab="all">
+              <span class="nav-item-left">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                <span>All Downloads</span>
+              </span>
+              <span class="tab-count" id="countAll">0</span>
+            </button>
+
+            <div class="nav-sublist">
+              <button class="nav-item nav-subitem tab" data-tab="Video">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2.18"></rect><polygon points="10 8 16 12 10 16 10 8" fill="currentColor" stroke="none"></polygon></svg>
+                  <span>Videos</span>
+                </span>
+              </button>
+              <button class="nav-item nav-subitem tab" data-tab="Music">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+                  <span>Music</span>
+                </span>
+              </button>
+              <button class="nav-item nav-subitem tab" data-tab="Compressed">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="21 8 21 21 3 21 3 8"></polyline><rect x="1" y="3" width="22" height="5"></rect><line x1="10" y1="12" x2="14" y2="12"></line></svg>
+                  <span>Compressed</span>
+                </span>
+              </button>
+              <button class="nav-item nav-subitem tab" data-tab="Programs">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M6 8h.01M10 8h.01M14 8h.01"></path></svg>
+                  <span>Programs</span>
+                </span>
+              </button>
+              <button class="nav-item nav-subitem tab" data-tab="Documents">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                  <span>Documents</span>
+                </span>
+              </button>
+              <button class="nav-item nav-subitem tab" data-tab="Torrents">
+                <span class="nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3v7a6 6 0 0 0 12 0V3M4 3h4M16 3h4"></path></svg>
+                  <span>Torrents</span>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="nav-divider"></div>
+
+          <button class="nav-item tab active" data-tab="active">
+            <span class="nav-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v14M19 9l-7 7-7-7M5 20h14"></path></svg>
+              <span>Downloading</span>
+            </span>
+            <span class="tab-count" id="countActive">0</span>
+          </button>
+
+          <button class="nav-item tab" data-tab="completed">
+            <span class="nav-item-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <span>Finished</span>
+            </span>
+            <span class="tab-count" id="countCompleted">0</span>
+          </button>
+        </div>
+
+        <!-- Disk Space Telemetry Card -->
+        <div class="disk-card">
+          <div class="disk-card-header">
+            <span class="disk-card-title">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+              <span>Disk Space</span>
+            </span>
+            <span id="diskFreeLabel" class="disk-free-chip">-- GB free</span>
+          </div>
+
+          <div class="disk-gauge-wrap">
+            <svg class="disk-arc-svg" viewBox="0 0 120 68" aria-hidden="true">
+              <path d="M 14 58 A 46 46 0 0 1 106 58" fill="none" stroke="var(--bg-elevated)" stroke-width="9" stroke-linecap="round"></path>
+              <path id="diskArcFill" d="M 14 58 A 46 46 0 0 1 106 58" fill="none" stroke="var(--accent)" stroke-width="9" stroke-linecap="round" stroke-dasharray="144.5" stroke-dashoffset="144.5"></path>
+            </svg>
+            <div class="disk-pct-readout" id="diskUsedPercent">0%</div>
+            <div class="disk-path-label font-mono" id="diskPathLabel">Downloads\MDM</div>
+          </div>
+
+          <button type="button" class="btn-solid-purple disk-cta" onclick="openMdmFolder()">
+            Open Downloads Folder
+          </button>
+        </div>
+      </aside>
+
+      <!-- Workspace Right Pane -->
+      <main class="main-content">
+
+        <!-- Action Strip (Add Url Pill + Toolbar Buttons) -->
+        <div class="action-strip">
+          <div class="add-url-pill">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+            </svg>
+            <input type="text" id="targetInput" placeholder="Add Url or magnet link (Ctrl+K)" autocomplete="off" spellcheck="false" />
+            <button id="addBtn" class="btn-add-circle" title="Start download" aria-label="Add download">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12"></path>
+                <polyline points="7 11 12 16 17 11"></polyline>
+                <path d="M5 20h14"></path>
+              </svg>
+            </button>
+          </div>
+
+          <div class="toolbar-actions">
+            <button id="btnStartQueue" class="tool-btn" onclick="startQueue()" title="Start or resume all queued/paused downloads">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+              <span>Resume</span>
+            </button>
+            <button id="btnPauseQueue" class="tool-btn" onclick="pauseQueue()" title="Pause all active downloads">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+              <span>Pause All</span>
+            </button>
+            <button id="btnBatchAdd" class="tool-btn" onclick="openBatchModal()" title="Import multiple URLs into the download queue">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+              <span>Batch</span>
+            </button>
+            <button id="btnConvertTs" class="tool-btn" onclick="convertPickedTsFile(this)" title="Losslessly remux any local .ts file into .mp4">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+              <span>Convert .ts</span>
+            </button>
+            <button id="toolbarSettingsBtn" class="tool-btn" title="Open Options & Preferences">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+              <span>Options</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Compact Collapsible Stream Strip (Shown when an active download exists) -->
+        <section class="telemetry-card" id="activeTelemetrySection" style="display: none;">
+          <div class="telemetry-header">
+            <button type="button" id="telemetryToggleBtn" class="telemetry-toggle-btn" aria-expanded="false" aria-controls="telemetryDetails" title="Toggle segment allocation & speed graph">
+              <svg class="telemetry-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+
+            <div class="telemetry-task-info">
+              <div class="task-tags-row">
+                <span class="task-tag" id="telemetryTypeBadge">Multi-stream</span>
+                <span class="task-tag tag-paused" id="telemetryPausedBadge" style="display: none;">Paused</span>
+              </div>
+              <h2 class="task-name" id="telemetryFileName">Waiting for stream...</h2>
+            </div>
+
+            <div class="telemetry-metrics">
+              <div class="metric">
+                <span class="metric-label">Speed</span>
+                <span class="metric-val" id="telemetrySpeed">0.0 <span class="unit">MB/s</span></span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">ETA</span>
+                <span class="metric-val" id="telemetryEta">--:--</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">Threads</span>
+                <span class="metric-val" id="telemetryConnections">8 <span class="unit">streams</span></span>
+              </div>
+              <div class="metric metric-pct">
+                <span class="metric-label">Progress</span>
+                <span class="metric-val segment-percent" id="telemetryPercent">0.0%</span>
+              </div>
+              <div class="telemetry-controls-hero">
+                <button type="button" id="heroBtnPause" class="btn-hero-action btn-pause" onclick="toggleActivePause()">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                  <span>Pause</span>
+                </button>
+                <button type="button" id="heroBtnCancel" class="btn-hero-action btn-cancel" onclick="cancelActiveTask()" title="Cancel download">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                  <span>Cancel</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="telemetry-details" id="telemetryDetails" hidden>
+            <div class="segment-visualizer-container">
+              <div class="segment-label-row">
+                <span class="segment-legend">Segment allocation</span>
+              </div>
+              <div class="segment-track" id="segmentTrack"></div>
+            </div>
+
+            <div class="sparkline-wrapper">
+              <canvas id="speedCanvas" height="36"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <!-- Main Downloads Table Card -->
+        <section class="ledger-card">
+          <div class="table-container">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th style="width: 96px;">Size</th>
+                  <th style="width: 22%;">Status</th>
+                  <th style="width: 84px;">Time Left</th>
+                  <th style="width: 84px;">Speed</th>
+                  <th style="width: 196px; text-align: right;">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Bottom Status Footer -->
+        <footer class="bottom-status-bar">
+          <div class="footer-left">
+            <span class="header-status" title="Local daemon process status">
+              <span class="status-dot"></span>
+              <span class="status-label">127.0.0.1:8765</span>
+            </span>
+            <span class="footer-sep">•</span>
+            <span id="footerSummaryText" class="footer-muted">Ready</span>
+          </div>
+          <div class="footer-right">
+            <span class="footer-speed-pill">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M19 12l-7 7-7-7"></path></svg>
+              <span id="footerLiveSpeed" class="font-mono">0.0 MB/s</span>
+            </span>
+            <span class="footer-sep">•</span>
+            <span id="footerActiveCount" class="footer-muted font-mono">0 active</span>
+          </div>
+        </footer>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- Settings Modal Dialog -->
+  <div id="settingsOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" style="display: none;">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h2 id="settingsTitle" class="modal-title">Settings</h2>
+          <p class="modal-subtitle">Configure appearance, storage paths, concurrency, and browser grabber</p>
+        </div>
+        <button id="closeSettingsBtn" class="btn-modal-close" aria-label="Close settings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Appearance Section -->
+        <div class="settings-section">
+          <div class="settings-section-label">Appearance</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Theme mode</div>
+              <div class="setting-desc">Switch universally across desktop app, download popups, and browser extension</div>
+            </div>
+            <select id="settingTheme" class="setting-select">
+              <option value="dark">Dark mode</option>
+              <option value="light">Light mode</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Storage Section -->
+        <div class="settings-section">
+          <div class="settings-section-label">Storage &amp; Folders</div>
+          <div class="setting-row-vertical">
+            <label for="settingDownloadDir" class="setting-label">Download directory</label>
+            <div class="input-with-btn">
+              <input type="text" id="settingDownloadDir" class="setting-input font-mono" spellcheck="false" />
+              <button id="browseDirBtn" type="button" class="btn-secondary">Browse...</button>
+            </div>
+          </div>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Auto-categorize downloads</div>
+              <div class="setting-desc">Sort files into Video, Music, Programs, Archives, and Documents subfolders</div>
+            </div>
+            <input type="checkbox" id="settingCategorize" class="setting-checkbox" />
+          </label>
+        </div>
+
+        <!-- Transfer Engine Section -->
+        <div class="settings-section">
+          <div class="settings-section-label">Transfer Engine</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Connections per download</div>
+              <div class="setting-desc">Concurrent byte-range streams used for segmented acceleration</div>
+            </div>
+            <select id="settingMaxConnections" class="setting-select">
+              <option value="1">1 thread</option>
+              <option value="4">4 threads</option>
+              <option value="8">8 threads</option>
+              <option value="16">16 threads</option>
+              <option value="32">32 threads</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Max concurrent downloads</div>
+              <div class="setting-desc">Additional downloads wait in queue until a slot frees up</div>
+            </div>
+            <select id="settingMaxConcurrent" class="setting-select">
+              <option value="1">1 at a time</option>
+              <option value="2">2 simultaneous</option>
+              <option value="3">3 simultaneous</option>
+              <option value="4">4 simultaneous</option>
+              <option value="6">6 simultaneous</option>
+              <option value="8">8 simultaneous</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Speed limit (KB/s)</div>
+              <div class="setting-desc">Total cap across active HTTP downloads (0 = unlimited)</div>
+            </div>
+            <input type="number" id="settingSpeedLimit" class="setting-input setting-input-sm font-mono" min="0" step="100" value="0" />
+          </div>
+        </div>
+
+        <!-- Video & Browser Grabber Section -->
+        <div class="settings-section">
+          <div class="settings-section-label">Browser &amp; Video Grabber</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Default video quality</div>
+              <div class="setting-desc">Target resolution for primary video download triggers</div>
+            </div>
+            <select id="settingDefaultQuality" class="setting-select">
+              <option value="best">Best available</option>
+              <option value="1080p">1080p Full HD</option>
+              <option value="720p">720p HD</option>
+              <option value="480p">480p SD</option>
+              <option value="audio">Audio only (MP3)</option>
+            </select>
+          </div>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Floating video grabber</div>
+              <div class="setting-desc">Display the download bar over detected web video players</div>
+            </div>
+            <input type="checkbox" id="settingShowGrabber" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Show compact badge on thumbnails</div>
+              <div class="setting-desc">Show a small hover badge on small preview thumbnails</div>
+            </div>
+            <input type="checkbox" id="settingShowThumbnails" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Auto-intercept browser downloads</div>
+              <div class="setting-desc">Automatically route Chrome file downloads to MDM</div>
+            </div>
+            <input type="checkbox" id="settingAutoIntercept" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Auto-remux .ts downloads to .mp4</div>
+              <div class="setting-desc">Losslessly convert downloaded MPEG-TS videos into standard MP4 files</div>
+            </div>
+            <input type="checkbox" id="settingAutoRemuxTs" class="setting-checkbox" />
+          </label>
+        </div>
+
+        <!-- Desktop Behavior Section -->
+        <div class="settings-section" style="border-bottom: none; padding-bottom: 0;">
+          <div class="settings-section-label">Behavior</div>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Show "New Download Task" dialog</div>
+              <div class="setting-desc">Ask where to save and confirm before starting each download</div>
+            </div>
+            <input type="checkbox" id="settingAskBeforeDownload" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Focus main window on start</div>
+              <div class="setting-desc">Bring main MDM window to foreground when download starts</div>
+            </div>
+            <input type="checkbox" id="settingFocusOnIntercept" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Duplicate download guard</div>
+              <div class="setting-desc">Check ledger history before re-downloading identical files</div>
+            </div>
+            <input type="checkbox" id="settingDuplicateCheck" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Launch at Windows startup</div>
+              <div class="setting-desc">Automatically run MDM in the background when you sign in</div>
+            </div>
+            <input type="checkbox" id="settingLaunchAtStartup" class="setting-checkbox" />
+          </label>
+          <label class="setting-row-toggle">
+            <div>
+              <div class="setting-label">Start minimized to hidden tray icon</div>
+              <div class="setting-desc">Keep window hidden in the Windows notification tray at boot</div>
+            </div>
+            <input type="checkbox" id="settingStartMinimizedAtStartup" class="setting-checkbox" />
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="resetSettingsBtn" type="button" class="btn-ghost-muted">Reset defaults</button>
+        <div class="modal-footer-actions">
+          <span id="settingsSaveStatus" class="settings-save-status"></span>
+          <button id="cancelSettingsBtn" type="button" class="btn-secondary">Cancel</button>
+          <button id="saveSettingsBtn" type="button" class="btn-primary">Save settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Refresh Expired Link Modal -->
+  <div id="refreshUrlOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="refreshUrlTitle" style="display: none;">
+    <div class="modal-panel" style="max-width: 500px;">
+      <div class="modal-header">
+        <div>
+          <h2 id="refreshUrlTitle" class="modal-title">Refresh Expired Link</h2>
+          <p class="modal-subtitle">Resume existing bytes on disk using a new download URL</p>
+        </div>
+        <button type="button" class="btn-modal-close" onclick="closeRefreshUrlModal()" aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row-vertical">
+          <span class="setting-label" id="refreshFileLabel">File</span>
+          <label for="refreshUrlInput" class="setting-desc">Paste fresh URL (progress already on disk will be preserved)</label>
+          <input type="text" id="refreshUrlInput" class="setting-input font-mono" placeholder="https://..." spellcheck="false" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-secondary" onclick="closeRefreshUrlModal()">Cancel</button>
+          <button id="confirmRefreshUrlBtn" type="button" class="btn-primary" onclick="submitRefreshUrl()">Update &amp; Resume</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Batch URLs Import Modal -->
+  <div id="batchOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="batchTitle" style="display: none;">
+    <div class="modal-panel" style="max-width: 520px;">
+      <div class="modal-header">
+        <div>
+          <h2 id="batchTitle" class="modal-title">Batch Add Downloads</h2>
+          <p class="modal-subtitle">Paste multiple HTTP URLs or magnet links (one per line) to queue sequentially</p>
+        </div>
+        <button type="button" class="btn-modal-close" onclick="closeBatchModal()" aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <textarea id="batchUrlsInput" class="setting-textarea font-mono" rows="7" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.mp4&#10;magnet:?xt=urn:btih:..."></textarea>
+      </div>
+      <div class="modal-footer">
+        <span></span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-secondary" onclick="closeBatchModal()">Cancel</button>
+          <button id="confirmBatchBtn" type="button" class="btn-primary" onclick="submitBatchUrls()">Add to Queue</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

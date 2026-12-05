@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Large bundled third-party binaries (yt-dlp, ffmpeg, ffprobe)
+packages/core/bin/*.exe
+packages/core/src/bin/*.exe
+*.exe
+
+# Runtime databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+debug.log
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Build / temporary artifacts
+dist/
+build/
+out/
+tmp/
+temp/
+.playwright-mcp/

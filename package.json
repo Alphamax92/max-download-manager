@@ -1,0 +1,29 @@
+{
+  "name": "mdm",
+  "version": "1.0.0",
+  "description": "Modern Download Manager (MDM) - High-performance dynamic segmentation accelerator, BitTorrent engine, and omniscient duplicate tracker",
+  "private": true,
+  "main": "electron-main.js",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "start": "node packages/core/src/index.js",
+    "app": "electron .",
+    "install:app": "powershell -ExecutionPolicy Bypass -File ./install-shortcuts.ps1"
+  },
+  "keywords": [
+    "download-manager",
+    "idm-alternative",
+    "torrent",
+    "dynamic-segmentation",
+    "http3",
+    "accelerator"
+  ],
+  "author": "MDM Team",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^40.8.0"
+  }
+}

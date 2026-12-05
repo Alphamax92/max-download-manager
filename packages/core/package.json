@@ -1,0 +1,12 @@
+{
+  "name": "@mdm/core",
+  "version": "1.0.0",
+  "description": "MDM Core Daemon Engine - Dynamic multi-part segmentation, sparse zero-merge direct writes, SQLite duplicate ledger, and BitTorrent client",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "mdm": "src/index.js",
+    "mdm-native-host": "src/server/native-host.js"
+  },
+  "dependencies": {}
+}

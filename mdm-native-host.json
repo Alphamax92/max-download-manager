@@ -1,0 +1,9 @@
+{
+  "name": "com.mdm.native_host",
+  "description": "MDM Native Messaging Host for Chrome and Chromium Browsers",
+  "path": "mdm-native-host.bat",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://*/"
+  ]
+}

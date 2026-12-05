@@ -1,0 +1,331 @@
+import electron from 'electron';
+const { app, BrowserWindow, Tray, Menu, shell, dialog } = electron;
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { DownloadLedger } from './packages/core/src/ledger/database.js';
+import { PreflightInspector } from './packages/core/src/ledger/preflight.js';
+import { RpcServer } from './packages/core/src/server/rpc-server.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const debugLogPath = path.join(os.homedir(), 'mdm-debug.log');
+function debugLog(...args) {
+  try {
+    fs.appendFileSync(debugLogPath, `[${new Date().toISOString()}] ${args.join(' ')}\n`);
+  } catch {}
+}
+
+debugLog('MDM process starting, PID:', process.pid);
+
+dialog.showErrorBox = (title, content) => {
+  debugLog('Error Box:', title, content);
+};
+
+process.on('uncaughtException', (err) => {
+  debugLog('Uncaught Exception:', err.stack || err.message);
+});
+
+try {
+  app.setAsDefaultProtocolClient('magnet');
+} catch {}
+
+const gotTheLock = app.requestSingleInstanceLock();
+debugLog('requestSingleInstanceLock returned:', gotTheLock);
+
+if (!gotTheLock) {
+  debugLog('Did NOT get lock. Calling app.quit()');
+  app.quit();
+} else {
+  debugLog('Acquired single instance lock successfully!');
+  let mainWindow = null;
+  let tray = null;
+  let isQuitting = false;
+  let serverInstance = null;
+  let appLedger = null;
+
+  app.on('second-instance', () => {
+    showAndFocusWindow();
+  });
+
+  function showAndFocusWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+    } else {
+      if (!mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.flashFrame(true);
+    }
+  }
+
+  // 1. Boot Core MDM Daemon
+  async function startCoreDaemon() {
+    debugLog('startCoreDaemon starting...');
+    try {
+      const ledger = new DownloadLedger();
+      appLedger = ledger;
+      const preflight = new PreflightInspector(ledger);
+      const server = new RpcServer({
+        ledger,
+        preflight,
+        port: 8765,
+        onDownloadIntercepted: () => {
+          showAndFocusWindow();
+        },
+        onDownloadPrompt: (promptObj) => {
+          openPromptDialog(promptObj);
+        },
+        onSettingsChanged: (settings) => {
+          syncStartupRegistration(settings);
+        },
+        onAction: (action, targetPath) => {
+          try {
+            debugLog('onAction called:', action, targetPath);
+            const mdmBase = path.join(os.homedir(), 'Downloads', 'MDM');
+            let finalTarget = targetPath ? path.normalize(targetPath) : '';
+
+            // If target file doesn't exist directly, check subfolders in MDM base
+            if (finalTarget && !fs.existsSync(finalTarget)) {
+              const basename = path.basename(finalTarget);
+              const pureName = basename.replace(/\s*\(\d+\)\.[^.]+$/, '').replace(/\.[^.]+$/, '');
+              const possibleFolders = ['Video', 'Music', 'Programs', 'Compressed', 'Documents', 'General'];
+              for (const sub of possibleFolders) {
+                const candidate = path.join(mdmBase, sub, basename);
+                if (fs.existsSync(candidate)) {
+                  finalTarget = candidate;
+                  break;
+                }
+                try {
+                  const subDir = path.join(mdmBase, sub);
+                  if (fs.existsSync(subDir)) {
+                    const dirFiles = fs.readdirSync(subDir);
+                    const match = dirFiles.find(f => f.startsWith(pureName) || pureName.startsWith(f.replace(/\.[^.]+$/, '')));
+                    if (match) {
+                      finalTarget = path.join(subDir, match);
+                      break;
+                    }
+                  }
+                } catch {}
+              }
+            }
+
+            if (action === 'OPEN_FILE') {
+              if (finalTarget && fs.existsSync(finalTarget)) {
+                debugLog('Opening file:', finalTarget);
+                shell.openPath(finalTarget).then(errStr => {
+                  if (errStr) {
+                    spawn('cmd.exe', ['/c', 'start', '""', finalTarget], { detached: true, stdio: 'ignore' });
+                  }
+                });
+              } else {
+                const folder = (finalTarget && fs.existsSync(path.dirname(finalTarget))) ? path.dirname(finalTarget) : mdmBase;
+                shell.openPath(folder);
+              }
+            } else if (action === 'REVEAL_FOLDER') {
+              debugLog('Revealing folder for:', finalTarget);
+              if (finalTarget && fs.existsSync(finalTarget)) {
+                shell.showItemInFolder(finalTarget);
+              } else {
+                const folder = (finalTarget && fs.existsSync(path.dirname(finalTarget))) ? path.dirname(finalTarget) : mdmBase;
+                shell.openPath(folder);
+              }
+            } else if (action === 'OPEN_MDM_ROOT') {
+              shell.openPath(mdmBase);
+            }
+          } catch (err) {
+            debugLog('[MDM Action Error]', err.message);
+          }
+        }
+      });
+      serverInstance = await server.start();
+      debugLog('serverInstance started successfully');
+    } catch (err) {
+      debugLog('[MDM Desktop] Core daemon port shared:', err.message);
+    }
+  }
+
+  function getStartupExecutable() {
+    const customExe = path.join(__dirname, 'node_modules', 'electron', 'dist', 'MDM.exe');
+    if (fs.existsSync(customExe)) return customExe;
+    return process.execPath;
+  }
+
+  function syncStartupRegistration(settings) {
+    if (!settings) return;
+    const enabled = settings.launchAtStartup !== false;
+    const startHidden = settings.startMinimizedAtStartup !== false;
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: enabled,
+        openAsHidden: enabled && startHidden,
+        path: getStartupExecutable(),
+        args: startHidden ? [__dirname, '--hidden'] : [__dirname]
+      });
+      debugLog('Synced login item settings:', JSON.stringify({ enabled, startHidden }));
+    } catch (err) {
+      debugLog('Failed to sync login item settings:', err.message);
+    }
+  }
+
+  function isHiddenStartupLaunch() {
+    if (process.argv.includes('--hidden') || process.argv.includes('--startup')) return true;
+    try {
+      const login = app.getLoginItemSettings();
+      return Boolean(login.wasOpenedAsHidden);
+    } catch {
+      return false;
+    }
+  }
+
+  // 2. Create Native App Window (Shown normally or kept hidden in tray on startup)
+  function createWindow(options = {}) {
+    const shouldShow = options.show !== false;
+    debugLog('createWindow called, show:', shouldShow);
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+
+    const isLight = appLedger && appLedger.getSettings().theme === 'light';
+    mainWindow = new BrowserWindow({
+      width: 1180,
+      height: 760,
+      minWidth: 760,
+      minHeight: 500,
+      resizable: true,
+      backgroundColor: isLight ? '#F4F5F8' : '#101116',
+      autoHideMenuBar: true,
+      title: 'MDM - Modern Download Manager',
+      icon: iconPath,
+      show: shouldShow,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: false,
+        webSecurity: false
+      }
+    });
+
+    // Try loading daemon HTTP, fallback to local HTML
+    mainWindow.loadURL('http://127.0.0.1:8765').catch(() => {
+      mainWindow.loadFile(path.join(__dirname, 'packages', 'ui', 'index.html'));
+    });
+
+    mainWindow.on('close', (event) => {
+      if (!isQuitting) {
+        event.preventDefault();
+        mainWindow.hide();
+      }
+    });
+
+    mainWindow.on('closed', () => {
+      mainWindow = null;
+    });
+  }
+
+  function openPromptDialog(promptObj) {
+    debugLog('openPromptDialog called:', promptObj.id, 'isDuplicate:', promptObj.isDuplicate);
+    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    const isDup = Boolean(promptObj.isDuplicate);
+    const isLight = appLedger && appLedger.getSettings().theme === 'light';
+
+    const dialogWin = new BrowserWindow({
+      width: isDup ? 520 : 590,
+      height: isDup ? 310 : 370,
+      resizable: false,
+      minimizable: true,
+      maximizable: false,
+      alwaysOnTop: true,
+      center: true,
+      backgroundColor: isLight ? '#F4F5F8' : '#101116',
+      autoHideMenuBar: true,
+      title: isDup ? 'Duplicate File Detected' : 'New Download Task',
+      icon: iconPath,
+      show: false,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: false,
+        webSecurity: false
+      }
+    });
+
+    dialogWin.once('ready-to-show', () => {
+      dialogWin.show();
+      dialogWin.focus();
+    });
+
+    const url = `http://127.0.0.1:8765/dialog.html?id=${encodeURIComponent(promptObj.id)}`;
+    dialogWin.loadURL(url).catch(() => {
+      dialogWin.loadFile(path.join(__dirname, 'packages', 'ui', 'dialog.html'), {
+        query: { id: promptObj.id }
+      });
+    });
+  }
+
+  // 3. Create System Tray Icon
+  function createTray() {
+    try {
+      const iconPath = path.join(__dirname, 'assets', 'icon.png');
+      tray = new Tray(iconPath);
+      tray.setToolTip('MDM - Modern Download Manager');
+
+      const contextMenu = Menu.buildFromTemplate([
+        {
+          label: 'Open MDM',
+          click: () => {
+            showAndFocusWindow();
+          }
+        },
+        {
+          label: 'Open MDM Downloads Folder',
+          click: () => {
+            const mdmDir = path.join(os.homedir(), 'Downloads', 'MDM');
+            shell.openPath(mdmDir);
+          }
+        },
+        { type: 'separator' },
+        {
+          label: 'Quit MDM',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          }
+        }
+      ]);
+
+      tray.setContextMenu(contextMenu);
+      tray.on('click', () => {
+        showAndFocusWindow();
+      });
+      tray.on('double-click', () => {
+        showAndFocusWindow();
+      });
+    } catch (err) {
+      console.warn('[MDM] Tray warning:', err.message);
+    }
+  }
+
+  app.whenReady().then(async () => {
+    debugLog('app.whenReady fired!');
+    const startHidden = isHiddenStartupLaunch();
+    await startCoreDaemon();
+    if (appLedger) {
+      syncStartupRegistration(appLedger.getSettings());
+    }
+    createTray();
+    createWindow({ show: !startHidden });
+
+    app.on('activate', () => {
+      showAndFocusWindow();
+    });
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+  });
+}

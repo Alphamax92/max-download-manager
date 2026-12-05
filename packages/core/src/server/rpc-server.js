@@ -1,0 +1,1097 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { exec, spawn } from 'node:child_process';
+import os from 'node:os';
+import { DownloadTask } from '../engine/http-client.js';
+import { StreamExtractorTask } from '../engine/stream-extractor.js';
+import { TorrentTask } from '../torrent/torrent-client.js';
+import { FolderCategorizer } from '../engine/folder-categorizer.js';
+import { BandwidthLimiter } from '../engine/rate-limiter.js';
+import { MediaConverter } from '../engine/media-converter.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export class RpcServer {
+  /**
+   * @param {Object} options
+   * @param {import('../ledger/database.js').DownloadLedger} options.ledger
+   * @param {import('../ledger/preflight.js').PreflightInspector} options.preflight
+   * @param {number} [options.port=8765]
+   * @param {Function} [options.onDownloadIntercepted]
+   */
+  constructor({ ledger, preflight, port = 8765, onDownloadIntercepted = null, onDownloadPrompt = null, onAction = null, onSettingsChanged = null }) {
+    this.ledger = ledger;
+    this.preflight = preflight;
+    this.port = port;
+    this.onDownloadIntercepted = onDownloadIntercepted;
+    this.onDownloadPrompt = onDownloadPrompt;
+    this.onAction = onAction;
+    this.onSettingsChanged = onSettingsChanged;
+    this.activeTasks = new Map();
+    this.pendingPrompts = new Map();
+    this.uiDistPath = path.resolve(__dirname, '../../../ui');
+    this.limiter = new BandwidthLimiter(0);
+
+    this.applySettings(this.ledger.getSettings());
+    this._restoreIncompleteTasks();
+  }
+
+  applySettings(settings) {
+    if (!settings) return;
+    if (settings.downloadDir) {
+      FolderCategorizer.setBaseMdmDir(settings.downloadDir);
+    }
+    FolderCategorizer.setCategorizeEnabled(settings.categorizeFolders !== false);
+    FolderCategorizer.setCategoryPaths(settings.categoryPaths || {});
+    FolderCategorizer.ensureAllDirectories();
+    if (this.limiter) {
+      this.limiter.setLimitKbps(settings.speedLimitKbps || 0);
+    }
+    this._pumpQueue();
+    if (typeof this.onSettingsChanged === 'function') {
+      this.onSettingsChanged(settings);
+    }
+  }
+
+  _registerTask(task, taskId = null) {
+    const id = taskId || `task_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this.activeTasks.set(id, task);
+
+    task.on('progress', snapshot => {
+      task._lastSnapshot = snapshot;
+    });
+    task.on('error', err => {
+      console.warn('[MDM Task Error]', err.message);
+      task._lastSnapshot = {
+        ...(task._lastSnapshot || {}),
+        isError: true,
+        errorMessage: err.message
+      };
+      this._pumpQueue();
+    });
+    task.on('status', (st) => {
+      if (st && (st.state === 'PAUSED' || st.state === 'ERROR' || st.state === 'ABORTED')) {
+        this._pumpQueue();
+      }
+    });
+    task.on('completed', () => {
+      this.activeTasks.delete(id);
+      this._pumpQueue();
+    });
+
+    return id;
+  }
+
+  _restoreIncompleteTasks() {
+    try {
+      const incomplete = this.ledger.listIncompleteDownloads();
+      for (const rec of incomplete) {
+        if (rec.task_type === 'stream') continue;
+        // Skip dead 0-byte failed links without a file on disk unless queued/paused
+        if (rec.status === 'failed' && (!rec.downloaded_bytes || rec.downloaded_bytes <= 0)) continue;
+        const task = DownloadTask.restoreFromRecord(rec, {
+          ledger: this.ledger,
+          preflight: this.preflight,
+          limiter: this.limiter
+        });
+        // Interrupted in-progress tasks come back paused so user doesn't get surprised on launch, ready to Resume
+        if (rec.status === 'in_progress') {
+          this.ledger.updateStatus(rec.id, 'paused');
+        }
+        this._registerTask(task, `restored_${rec.id}`);
+      }
+    } catch (err) {
+      console.warn('[MDM] Restore incomplete warning:', err.message);
+    }
+  }
+
+  _getRunningCount() {
+    let running = 0;
+    for (const task of this.activeTasks.values()) {
+      if (!task.isPaused && !task.isQueued && !task.isError && !task.isAborted && !task._completed) {
+        running++;
+      }
+    }
+    return running;
+  }
+
+  _pumpQueue() {
+    const settings = this.ledger.getSettings();
+    const maxConcurrent = Math.max(1, Number(settings.maxConcurrentDownloads) || 4);
+    let running = this._getRunningCount();
+
+    if (running >= maxConcurrent) return;
+
+    for (const task of this.activeTasks.values()) {
+      if (running >= maxConcurrent) break;
+      if (task.isQueued && !task.isError && !task.isAborted && !task._completed) {
+        running++;
+        Promise.resolve(task.resume()).catch(() => {});
+      }
+    }
+  }
+
+  _extractFilename(url, providedFilename, title) {
+    if (providedFilename && providedFilename.trim()) {
+      return path.basename(providedFilename.trim());
+    }
+    if (title && title.trim()) {
+      const clean = title.trim().replace(/[\\/:*?"<>|]/g, '_');
+      return clean.includes('.') ? clean : `${clean}.mp4`;
+    }
+    try {
+      const parsed = new URL(url);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      let name = segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : 'download.bin';
+      if (name.includes('?')) name = name.split('?')[0];
+      return name || 'download.bin';
+    } catch {
+      return 'download.bin';
+    }
+  }
+
+  _isStreamingTarget(url, mime = '') {
+    if (!url) return false;
+    return (
+      url.includes('youtube.com') ||
+      url.includes('youtu.be') ||
+      url.includes('vimeo.com') ||
+      url.includes('tiktok.com') ||
+      url.includes('twitter.com') ||
+      url.includes('x.com') ||
+      url.includes('facebook.com') ||
+      url.includes('dailymotion.com') ||
+      url.includes('twitch.tv') ||
+      url.includes('cumzie.com') ||
+      url.includes('eporner.com') ||
+      url.includes('spankbang.com') ||
+      url.includes('xhamster.com') ||
+      url.includes('pornhub.com') ||
+      url.includes('xvideos.com') ||
+      url.includes('internetchicks.com') ||
+      url.includes('tapecontent.net') ||
+      url.includes('streamtape.com') ||
+      url.includes('pimpbunny.com') ||
+      /\.(m3u8|mpd|ts)(\?.*)?$/i.test(url) ||
+      Boolean(mime && (mime.includes('mpegurl') || mime.includes('video/mp2t')))
+    );
+  }
+
+  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true }) {
+    const settings = this.ledger.getSettings();
+    const isTorrent = Boolean(url && url.startsWith('magnet:'));
+    const isStreaming = !isTorrent && (this._isStreamingTarget(url, mime) || Boolean(format && format !== 'best'));
+
+    const resolvedCategory = category || (isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(filename, isTorrent));
+    const resolvedDest = destinationPath
+      ? FolderCategorizer.ensureUniquePath(destinationPath)
+      : FolderCategorizer.getDestinationPath(filename, isTorrent, resolvedCategory);
+
+    let task;
+    if (isStreaming) {
+      task = new StreamExtractorTask({
+        url,
+        title: title || filename.replace(/\.[^.]+$/, ''),
+        format: format || settings.defaultVideoQuality || 'best',
+        referrer: referrer || '',
+        destinationPath: resolvedDest,
+        category: resolvedCategory,
+        ledger: this.ledger
+      });
+    } else {
+      task = new DownloadTask({
+        url,
+        destinationPath: resolvedDest,
+        ledger: this.ledger,
+        preflight: this.preflight,
+        maxConnections: connections || settings.maxConnections || 8,
+        headers: referrer ? { Referer: referrer } : {},
+        limiter: this.limiter,
+        category: resolvedCategory,
+        description
+      });
+      task.filename = path.basename(resolvedDest);
+      task.url = url;
+      task.destinationPath = resolvedDest;
+      task.category = resolvedCategory;
+    }
+
+    const maxConcurrent = Math.max(1, Number(settings.maxConcurrentDownloads) || 4);
+    const shouldQueue = !startPaused && (this._getRunningCount() >= maxConcurrent);
+    const taskId = this._registerTask(task);
+
+    if (this.onDownloadIntercepted && settings.focusOnIntercept === true) {
+      this.onDownloadIntercepted(task);
+    }
+
+    if (startPaused) {
+      if (typeof task.queuePaused === 'function') {
+        task.queuePaused({ status: 'paused' });
+      } else {
+        task.isPaused = true;
+      }
+      return { taskId, task, destinationPath: resolvedDest };
+    }
+
+    if (shouldQueue) {
+      if (typeof task.queuePaused === 'function') {
+        task.queuePaused({ status: 'queued' });
+      } else {
+        task.isPaused = true;
+        task.isQueued = true;
+      }
+      return { taskId, task, destinationPath: resolvedDest, queued: true };
+    }
+
+    task.start(force).then((res) => {
+      if (!res || res.status === 'COMPLETED' || res.status === 'ABORTED') {
+        this.activeTasks.delete(taskId);
+        this._pumpQueue();
+      }
+    }).catch((err) => {
+      task._lastSnapshot = {
+        ...(task._lastSnapshot || {}),
+        isError: true,
+        errorMessage: err.message || 'Download failed'
+      };
+      this._pumpQueue();
+    });
+
+    return { taskId, task, destinationPath: resolvedDest };
+  }
+
+  _getDiskSpace(targetPath) {
+    try {
+      let checkPath = targetPath || FolderCategorizer.getBaseMdmDir();
+      while (checkPath && !fs.existsSync(checkPath)) {
+        const parent = path.dirname(checkPath);
+        if (parent === checkPath) break;
+        checkPath = parent;
+      }
+      const stats = fs.statfsSync(checkPath || os.homedir());
+      const bsize = Number(stats.bsize || 4096);
+      const totalBytes = Number(stats.blocks || 0) * bsize;
+      const freeBytes = Number(stats.bavail ?? stats.bfree ?? 0) * bsize;
+      const usedBytes = Math.max(0, totalBytes - freeBytes);
+      const usedPercent = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
+      return {
+        path: targetPath || FolderCategorizer.getBaseMdmDir(),
+        totalBytes,
+        freeBytes,
+        usedBytes,
+        usedPercent
+      };
+    } catch {
+      return {
+        path: targetPath || FolderCategorizer.getBaseMdmDir(),
+        totalBytes: 0,
+        freeBytes: 0,
+        usedBytes: 0,
+        usedPercent: 0
+      };
+    }
+  }
+
+  async _createDownloadPrompt({ url, filename, title = '', format = 'best', referrer = '', mime = '', isStreaming = false, connections = null }) {
+    const settings = this.ledger.getSettings();
+    const isTorrent = Boolean(url && url.startsWith('magnet:'));
+    const category = isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(filename, isTorrent);
+    const destinationPath = FolderCategorizer.getDestinationPath(filename, isTorrent, category);
+    const disk = this._getDiskSpace(path.dirname(destinationPath));
+
+    const promptId = `prompt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const promptObj = {
+      id: promptId,
+      url,
+      title,
+      filename,
+      category,
+      destinationPath,
+      fileSize: null,
+      format,
+      referrer,
+      mime,
+      isStreaming,
+      isTorrent,
+      connections: connections || settings.maxConnections || 8,
+      isDuplicate: false,
+      duplicateInfo: null,
+      probeDone: false,
+      rememberCategoryPath: Boolean(settings.categoryPaths && settings.categoryPaths[category]),
+      categorySavedDir: FolderCategorizer.getDirForCategory(category),
+      availableDiskBytes: disk.freeBytes
+    };
+
+    this.pendingPrompts.set(promptId, promptObj);
+
+    // Quick synchronous pre-check against disk/ledger + background HTTP probe
+    if (settings.duplicateCheck !== false) {
+      const catDir = FolderCategorizer.getDirForCategory(category);
+      const exactDiskPath = path.join(catDir, filename);
+      if (filename && filename !== 'download.bin' && fs.existsSync(exactDiskPath)) {
+        try {
+          const st = fs.statSync(exactDiskPath);
+          if (st.size > 0) {
+            promptObj.isDuplicate = true;
+            promptObj.duplicateInfo = {
+              title: `You already downloaded "${filename}"`,
+              description: `A file with this name already exists in your ${category} folder.`,
+              location: exactDiskPath,
+              state: 'EXISTS',
+              existingSize: st.size,
+              filename
+            };
+          }
+        } catch {}
+      }
+
+      const probeTargetPromise = this.preflight.probe(url, { headers: referrer ? { Referer: referrer } : {} })
+        .then((probe) => {
+          if (probe) {
+            if (probe.fileSize && probe.fileSize > 1) {
+              promptObj.fileSize = probe.fileSize;
+            }
+            if (probe.filename && !title && (!filename || filename === 'download.bin')) {
+              promptObj.filename = probe.filename;
+              promptObj.category = FolderCategorizer.getCategoryForFile(probe.filename, isTorrent);
+              promptObj.destinationPath = FolderCategorizer.getDestinationPath(probe.filename, isTorrent, promptObj.category);
+            }
+            if (probe.isDuplicate && !promptObj.isDuplicate) {
+              promptObj.isDuplicate = true;
+              promptObj.duplicateInfo = {
+                ...probe.message,
+                fileStatus: probe.fileStatus || null,
+                existingSize: probe.fileSize || null,
+                filename: probe.filename || promptObj.filename
+              };
+            }
+          }
+          promptObj.probeDone = true;
+        })
+        .catch(() => {
+          promptObj.probeDone = true;
+        });
+
+      // Wait briefly (up to 450ms) so fast servers show exact size & duplicate status without delaying Chrome
+      await Promise.race([
+        probeTargetPromise,
+        new Promise(r => setTimeout(r, 450))
+      ]);
+    } else {
+      promptObj.probeDone = true;
+    }
+
+    if (this.onDownloadPrompt) {
+      this.onDownloadPrompt(promptObj);
+    }
+    return promptObj;
+  }
+
+  start() {
+    const server = http.createServer(async (req, res) => {
+      // CORS headers
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        return res.end();
+      }
+
+      const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      const pathname = parsedUrl.pathname;
+
+      try {
+        // API Route: Intercept from Chrome
+        if (pathname === '/api/intercept' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const settings = this.ledger.getSettings();
+          const rawFilename = this._extractFilename(body.url, body.filename, body.title);
+          const isStreamingSite = this._isStreamingTarget(body.url, body.mime || '');
+
+          if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
+            const promptObj = await this._createDownloadPrompt({
+              url: body.url,
+              filename: rawFilename,
+              title: body.title || (rawFilename !== 'download.bin' ? rawFilename.replace(/\.[^.]+$/, '') : ''),
+              format: body.format || settings.defaultVideoQuality || 'best',
+              referrer: body.referrer || '',
+              mime: body.mime || '',
+              isStreaming: isStreamingSite
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
+          }
+
+          if (settings.duplicateCheck !== false && body.force !== true && this.onDownloadPrompt) {
+            const probe = await this.preflight.probe(body.url, { headers: body.referrer ? { Referer: body.referrer } : {} }).catch(() => null);
+            if (probe && probe.isDuplicate) {
+              const promptObj = await this._createDownloadPrompt({
+                url: body.url,
+                filename: rawFilename,
+                title: body.title || '',
+                format: body.format || 'best',
+                referrer: body.referrer || '',
+                mime: body.mime || '',
+                isStreaming: isStreamingSite
+              });
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, duplicate: true }));
+            }
+          }
+
+          const started = this._launchDownloadTask({
+            url: body.url,
+            filename: rawFilename,
+            title: body.title || (rawFilename !== 'download.bin' ? rawFilename.replace(/\.[^.]+$/, '') : ''),
+            format: body.format || settings.defaultVideoQuality || 'best',
+            referrer: body.referrer || '',
+            mime: body.mime || '',
+            force: true
+          });
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, taskId: started.taskId, destinationPath: started.destinationPath }));
+        }
+
+        // API Route: Video Stream Extractor
+        if (pathname === '/api/video-stream' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const settings = this.ledger.getSettings();
+          const rawFilename = this._extractFilename(body.url, body.filename, body.title);
+          const chosenFormat = body.format || settings.defaultVideoQuality || 'best';
+
+          if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
+            const promptObj = await this._createDownloadPrompt({
+              url: body.url,
+              filename: rawFilename,
+              title: body.title || '',
+              format: chosenFormat,
+              referrer: body.referrer || '',
+              isStreaming: true
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
+          }
+
+          const started = this._launchDownloadTask({
+            url: body.url,
+            filename: rawFilename,
+            title: body.title || '',
+            format: chosenFormat,
+            referrer: body.referrer || '',
+            force: true
+          });
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, taskId: started.taskId, destinationPath: started.destinationPath }));
+        }
+
+        // API Route: Video Formats Query (Real available resolutions)
+        if (pathname === '/api/video-formats' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const result = await StreamExtractorTask.getAvailableFormats(body.url);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(result || { formats: [] }));
+        }
+
+        // API Route: Manual Download
+        if (pathname === '/api/download' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const settings = this.ledger.getSettings();
+          const rawFilename = this._extractFilename(body.url, body.filename, body.title);
+          const isStreaming = this._isStreamingTarget(body.url, '');
+
+          if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
+            const promptObj = await this._createDownloadPrompt({
+              url: body.url,
+              filename: rawFilename,
+              title: body.title || '',
+              format: body.format || settings.defaultVideoQuality || 'best',
+              referrer: body.referrer || '',
+              connections: body.connections,
+              isStreaming
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
+          }
+
+          const started = this._launchDownloadTask({
+            url: body.url,
+            filename: rawFilename,
+            title: body.title || '',
+            format: body.format || 'best',
+            destinationPath: body.destinationPath || '',
+            connections: body.connections,
+            force: body.force === true || settings.duplicateCheck === false
+          });
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, taskId: started.taskId, destinationPath: started.destinationPath }));
+        }
+
+        // API Route: Pending Download Prompt Endpoints
+        if (pathname === '/api/prompt' && req.method === 'GET') {
+          const promptId = parsedUrl.searchParams.get('id');
+          const promptObj = promptId ? this.pendingPrompts.get(promptId) : null;
+          if (!promptObj) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Prompt not found' }));
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(promptObj));
+        }
+
+        if (pathname === '/api/prompt/category-dir' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const cat = body.category || 'General';
+          const filename = body.filename ? path.basename(body.filename) : 'download.bin';
+          const settings = this.ledger.getSettings();
+          const dest = FolderCategorizer.getDestinationPath(filename, cat === 'Torrents', cat);
+          const categoryDir = FolderCategorizer.getDirForCategory(cat);
+          const disk = this._getDiskSpace(categoryDir);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({
+            destinationPath: dest,
+            categoryDir,
+            remembered: Boolean(settings.categoryPaths && settings.categoryPaths[cat]),
+            availableDiskBytes: disk.freeBytes
+          }));
+        }
+
+        if (pathname === '/api/prompt/browse' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const currentPath = body.currentPath || FolderCategorizer.getBaseMdmDir();
+          const initialDir = fs.existsSync(path.dirname(currentPath)) ? path.dirname(currentPath) : FolderCategorizer.getBaseMdmDir();
+          const initialName = path.basename(currentPath) || 'download.bin';
+          const psScript = `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.InitialDirectory = '${initialDir.replace(/'/g, "''")}'; $d.FileName = '${initialName.replace(/'/g, "''")}'; $d.Title = 'Save Download As'; $d.OverwritePrompt = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }`;
+          exec(`powershell -NoProfile -Command "${psScript}"`, (err, stdout) => {
+            const selected = (stdout || '').trim();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ canceled: !selected, path: selected || null }));
+          });
+          return;
+        }
+
+        if (pathname === '/api/prompt/resolve' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const promptObj = this.pendingPrompts.get(body.promptId);
+          if (!promptObj) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Prompt expired' }));
+          }
+
+          const action = body.action || 'cancel';
+          this.pendingPrompts.delete(body.promptId);
+
+          if (action === 'cancel') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, action: 'cancelled' }));
+          }
+
+          if (action === 'open_existing' || action === 'reveal_existing') {
+            const target = (promptObj.duplicateInfo && promptObj.duplicateInfo.location) || promptObj.destinationPath;
+            const sysAction = action === 'open_existing' ? 'OPEN_FILE' : 'REVEAL_FOLDER';
+            if (this.onAction) {
+              this.onAction(sysAction, target);
+            } else {
+              const norm = path.normalize(target);
+              if (sysAction === 'OPEN_FILE' && fs.existsSync(norm)) {
+                spawn('cmd.exe', ['/c', 'start', '""', norm], { detached: true, stdio: 'ignore' });
+              } else if (fs.existsSync(norm)) {
+                spawn('explorer.exe', [`/select,${norm}`], { detached: true, stdio: 'ignore' });
+              }
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, action }));
+          }
+
+          // action === 'start' or 'later'
+          const finalUrl = (body.url && body.url.trim()) || promptObj.url;
+          const finalDest = (body.destinationPath && body.destinationPath.trim()) || promptObj.destinationPath;
+          const finalCategory = body.category || promptObj.category;
+          const finalFilename = path.basename(finalDest);
+
+          // Persist remembered category directory if checked
+          if (body.rememberCategoryPath && finalCategory) {
+            const currentSettings = this.ledger.getSettings();
+            const catPaths = { ...(currentSettings.categoryPaths || {}) };
+            catPaths[finalCategory] = path.dirname(finalDest);
+            const saved = this.ledger.updateSettings({ categoryPaths: catPaths });
+            this.applySettings(saved);
+          }
+
+          if (finalUrl.startsWith('magnet:')) {
+            const task = new TorrentTask({
+              magnetUri: finalUrl,
+              destinationDir: path.dirname(finalDest),
+              ledger: this.ledger,
+              sequential: false
+            });
+            if (action === 'start') {
+              task.start(true).catch(() => {});
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, action, destinationPath: finalDest }));
+          }
+
+          const started = this._launchDownloadTask({
+            url: finalUrl,
+            filename: finalFilename,
+            title: promptObj.title || finalFilename.replace(/\.[^.]+$/, ''),
+            format: promptObj.format || 'best',
+            referrer: promptObj.referrer || '',
+            mime: promptObj.mime || '',
+            category: finalCategory,
+            destinationPath: finalDest,
+            description: body.description || null,
+            connections: promptObj.connections,
+            startPaused: action === 'later',
+            force: true
+          });
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, action, taskId: started.taskId, destinationPath: started.destinationPath }));
+        }
+
+        // API Route: Settings (Get & Update)
+        if (pathname === '/api/settings' && req.method === 'GET') {
+          const settings = this.ledger.getSettings();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(settings));
+        }
+
+        if (pathname === '/api/settings' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          if (body.reset === true) {
+            const defaults = this.ledger.getDefaultSettings();
+            const saved = this.ledger.updateSettings(defaults);
+            this.applySettings(saved);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify(saved));
+          }
+          const saved = this.ledger.updateSettings(body);
+          this.applySettings(saved);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(saved));
+        }
+
+        if (pathname === '/api/settings/browse-folder' && req.method === 'POST') {
+          const psScript = `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select MDM Download Directory'; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }`;
+          exec(`powershell -NoProfile -Command "${psScript}"`, (err, stdout) => {
+            const selected = (stdout || '').trim();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ canceled: !selected, path: selected || null }));
+          });
+          return;
+        }
+
+        // API Route: Active Downloads (Live Real-Time Telemetry)
+        if (pathname === '/api/active' && req.method === 'GET') {
+          const tasks = [];
+          for (const [id, task] of this.activeTasks.entries()) {
+            // Always query the live supervisor for true instantaneous progress and speed
+            let liveSnapshot = task.supervisor ? task.supervisor.getSnapshot() : (task._lastSnapshot || null);
+            const isErr = Boolean(task.isError || (task._lastSnapshot && task._lastSnapshot.isError));
+            const errMsg = task.errorMessage || (task._lastSnapshot && task._lastSnapshot.errorMessage) || '';
+            if (isErr || task.isPaused || task.isQueued) {
+              liveSnapshot = {
+                ...(liveSnapshot || {}),
+                totalSpeed: 0,
+                activeConnections: 0,
+                ...(isErr ? { isError: true, errorMessage: errMsg } : {})
+              };
+            }
+            tasks.push({
+              id,
+              filename: task.filename,
+              url: task.url,
+              destinationPath: task.destinationPath,
+              category: task.category,
+              isPaused: Boolean(task.isPaused),
+              isQueued: Boolean(task.isQueued),
+              snapshot: liveSnapshot
+            });
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(tasks));
+        }
+
+        // API Route: Pause Task
+        if (pathname === '/api/pause' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const task = this.activeTasks.get(body.taskId);
+          if (task) {
+            task.isQueued = false;
+            task.pause();
+            this._pumpQueue();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        // API Route: Resume Task
+        if (pathname === '/api/resume' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const task = this.activeTasks.get(body.taskId);
+          if (task) {
+            if (task._lastSnapshot) {
+              task._lastSnapshot.isError = false;
+              task._lastSnapshot.errorMessage = '';
+            }
+            await task.resume();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        // API Route: Refresh Expired URL & Resume
+        if (pathname === '/api/refresh-url' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const task = this.activeTasks.get(body.taskId);
+          if (!task || !body.newUrl) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Task or newUrl missing' }));
+          }
+          if (task._lastSnapshot) {
+            task._lastSnapshot.isError = false;
+            task._lastSnapshot.errorMessage = '';
+          }
+          if (typeof task.refreshUrl === 'function') {
+            await task.refreshUrl(body.newUrl, true);
+          } else {
+            task.url = body.newUrl.trim();
+            await task.resume();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        // API Route: Queue Controls (Start All / Pause All / Batch Add)
+        if (pathname === '/api/queue/start-all' && req.method === 'POST') {
+          for (const task of this.activeTasks.values()) {
+            if ((task.isPaused || task.isError) && !task.isAborted && !task._completed) {
+              task.isQueued = true;
+              task.isError = false;
+              task.errorMessage = '';
+              if (task._lastSnapshot) {
+                task._lastSnapshot.isError = false;
+                task._lastSnapshot.errorMessage = '';
+              }
+              if (task.ledgerId) this.ledger.updateStatus(task.ledgerId, 'queued');
+            }
+          }
+          this._pumpQueue();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        if (pathname === '/api/queue/pause-all' && req.method === 'POST') {
+          for (const task of this.activeTasks.values()) {
+            if (!task._completed && !task.isAborted) {
+              task.isQueued = false;
+              task.pause();
+            }
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        if (pathname === '/api/batch-download' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const urls = Array.isArray(body.urls) ? body.urls : [];
+          const added = [];
+          for (const rawUrl of urls) {
+            const trimmed = String(rawUrl || '').trim();
+            if (!trimmed) continue;
+            if (trimmed.startsWith('magnet:')) {
+              const torrentDir = FolderCategorizer.getDirForCategory('Torrents');
+              const t = new TorrentTask({ magnetUri: trimmed, destinationDir: torrentDir, ledger: this.ledger });
+              t.start(true).catch(() => {});
+              added.push({ url: trimmed, torrent: true });
+            } else {
+              const fname = this._extractFilename(trimmed, '', '');
+              const started = this._launchDownloadTask({ url: trimmed, filename: fname, force: true });
+              added.push({ url: trimmed, taskId: started.taskId, queued: Boolean(started.queued) });
+            }
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, count: added.length, items: added }));
+        }
+
+        // API Route: Convert Existing .ts File to .mp4
+        if (pathname === '/api/convert-ts' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          let targetPath = body.filePath || '';
+          let recordId = body.id || null;
+
+          if (!targetPath && recordId) {
+            const dl = this.ledger.getDownloadById(recordId);
+            if (dl && dl.file_path) targetPath = dl.file_path;
+          }
+
+          if (!targetPath || !fs.existsSync(targetPath)) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Source .ts file not found on disk' }));
+          }
+
+          const deleteOriginal = body.deleteOriginal === true;
+          const result = await MediaConverter.remuxTsToMp4(targetPath, null, { deleteOriginal });
+
+          if (recordId) {
+            this.ledger.updateConvertedFile(recordId, {
+              filename: result.filename,
+              filePath: result.outputPath,
+              fileSize: result.fileSize
+            });
+          } else {
+            this.ledger.recordDownload({
+              url: `file://${targetPath}`,
+              filename: result.filename,
+              filePath: result.outputPath,
+              fileSize: result.fileSize,
+              status: 'completed',
+              category: 'Video'
+            });
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, ...result }));
+        }
+
+        if (pathname === '/api/convert-ts/browse' && req.method === 'POST') {
+          const baseDir = FolderCategorizer.getDirForCategory('Video');
+          const psScript = `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.InitialDirectory = '${baseDir.replace(/'/g, "''")}'; $d.Filter = 'MPEG-TS Video (*.ts)|*.ts|All Files (*.*)|*.*'; $d.Title = 'Select .ts Video to Convert to MP4'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }`;
+          exec(`powershell -NoProfile -Command "${psScript}"`, async (err, stdout) => {
+            const selected = (stdout || '').trim();
+            if (!selected || !fs.existsSync(selected)) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ canceled: true }));
+            }
+            try {
+              const result = await MediaConverter.remuxTsToMp4(selected, null, { deleteOriginal: false });
+              this.ledger.recordDownload({
+                url: `file://${selected}`,
+                filename: result.filename,
+                filePath: result.outputPath,
+                fileSize: result.fileSize,
+                status: 'completed',
+                category: 'Video'
+              });
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ canceled: false, ok: true, ...result }));
+            } catch (convErr) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: convErr.message }));
+            }
+          });
+          return;
+        }
+
+        // API Route: Cancel Task
+        if (pathname === '/api/cancel' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const task = this.activeTasks.get(body.taskId);
+          if (task) {
+            task.abort();
+            this.activeTasks.delete(body.taskId);
+            this._pumpQueue();
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        // API Route: Torrent Download
+        if (pathname === '/api/torrent' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const settings = this.ledger.getSettings();
+          const parsedMagnet = this.preflight.parseMagnet(body.magnetUri || '');
+          const rawName = parsedMagnet.displayName || 'Torrent Download';
+
+          if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
+            const promptObj = await this._createDownloadPrompt({
+              url: body.magnetUri,
+              filename: rawName,
+              title: rawName,
+              isStreaming: false
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id }));
+          }
+
+          const torrentDir = FolderCategorizer.getDirForCategory('Torrents');
+          const task = new TorrentTask({
+            magnetUri: body.magnetUri,
+            destinationDir: body.destinationDir || torrentDir,
+            ledger: this.ledger,
+            sequential: body.sequential === true
+          });
+
+          const result = await task.start(body.force === true);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(result));
+        }
+
+        // API Route: Probe target
+        if (pathname === '/api/probe' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const probe = await this.preflight.probe(body.target, body.options || {});
+          
+          if (!probe.isTorrent && probe.filename) {
+            probe.suggestedPath = FolderCategorizer.getDestinationPath(probe.filename, false);
+            probe.category = FolderCategorizer.getCategoryForFile(probe.filename, false);
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(probe));
+        }
+
+        if (pathname === '/api/disk-space' && req.method === 'GET') {
+          const target = parsedUrl.searchParams.get('path') || FolderCategorizer.getBaseMdmDir();
+          const disk = this._getDiskSpace(target);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(disk));
+        }
+
+        // API Route: Download Ledger History
+        if (pathname === '/api/downloads' && req.method === 'GET') {
+          const downloads = this.ledger.listDownloads(100);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(downloads));
+        }
+
+        // API Route: System Action (Open File / Reveal Folder)
+        if (pathname === '/api/action' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          const { action, targetPath, id } = body;
+          const mdmBase = FolderCategorizer.getBaseMdmDir();
+
+          let resolvedPath = targetPath;
+          if (!resolvedPath && id) {
+            const dl = this.ledger.getDownloadById(id);
+            if (dl && dl.file_path) resolvedPath = dl.file_path;
+          }
+
+          if (resolvedPath && !fs.existsSync(resolvedPath)) {
+            const basename = path.basename(resolvedPath);
+            const pureName = basename.replace(/\s*\(\d+\)\.[^.]+$/, '').replace(/\.[^.]+$/, '');
+            const possibleFolders = ['Video', 'Music', 'Programs', 'Compressed', 'Documents', 'General'];
+            for (const sub of possibleFolders) {
+              const candidate = path.join(mdmBase, sub, basename);
+              if (fs.existsSync(candidate)) {
+                resolvedPath = candidate;
+                break;
+              }
+              try {
+                const subDir = path.join(mdmBase, sub);
+                if (fs.existsSync(subDir)) {
+                  const dirFiles = fs.readdirSync(subDir);
+                  const match = dirFiles.find(f => f.startsWith(pureName) || pureName.startsWith(f.replace(/\.[^.]+$/, '')));
+                  if (match) {
+                    resolvedPath = path.join(subDir, match);
+                    break;
+                  }
+                }
+              } catch {}
+            }
+          }
+
+          if (this.onAction) {
+            this.onAction(action, resolvedPath);
+          } else {
+            const finalPath = resolvedPath ? path.normalize(resolvedPath) : '';
+            if (action === 'OPEN_FILE') {
+              if (finalPath && fs.existsSync(finalPath)) {
+                spawn('cmd.exe', ['/c', 'start', '""', finalPath], { detached: true, stdio: 'ignore' });
+              } else {
+                const parent = (finalPath && fs.existsSync(path.dirname(finalPath))) ? path.dirname(finalPath) : mdmBase;
+                spawn('explorer.exe', [parent], { detached: true, stdio: 'ignore' });
+              }
+            } else if (action === 'REVEAL_FOLDER') {
+              if (finalPath && fs.existsSync(finalPath)) {
+                spawn('explorer.exe', [`/select,${finalPath}`], { detached: true, stdio: 'ignore' });
+              } else {
+                const parent = (finalPath && fs.existsSync(path.dirname(finalPath))) ? path.dirname(finalPath) : mdmBase;
+                spawn('explorer.exe', [parent], { detached: true, stdio: 'ignore' });
+              }
+            } else if (action === 'OPEN_MDM_ROOT') {
+              spawn('explorer.exe', [mdmBase], { detached: true, stdio: 'ignore' });
+            }
+          }
+
+          if (action === 'RESTORE_WINDOW' && this.onDownloadIntercepted) {
+            this.onDownloadIntercepted();
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        // Static files for Desktop Dashboard UI
+        let filePath = path.join(this.uiDistPath, pathname === '/' ? 'index.html' : pathname);
+        if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          const ext = path.extname(filePath).toLowerCase();
+          const mimeTypes = {
+            '.html': 'text/html',
+            '.css': 'text/css',
+            '.js': 'application/javascript',
+            '.json': 'application/json',
+            '.svg': 'image/svg+xml',
+            '.png': 'image/png'
+          };
+          res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+          return fs.createReadStream(filePath).pipe(res);
+        }
+
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not Found');
+      } catch (err) {
+        console.error('[MDM Route Error]', err.stack || err.message);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+
+    return new Promise((resolve, reject) => {
+      server.on('error', (err) => {
+        if (err.code === 'EADDRINUSE') {
+          console.log(`[MDM] Port ${this.port} is already active (shared daemon). Reusing existing instance.`);
+          resolve(server);
+        } else {
+          console.error('[MDM] Server error:', err);
+          reject(err);
+        }
+      });
+
+      server.listen(this.port, '127.0.0.1', () => {
+        console.log(`[MDM] Core Engine & Dashboard running on http://127.0.0.1:${this.port}`);
+        resolve(server);
+      });
+    });
+  }
+
+  readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      let data = '';
+      req.on('data', chunk => { data += chunk; });
+      req.on('end', () => {
+        try {
+          if (!data) return resolve({});
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            const sanitized = data.replace(/\\"/g, '"');
+            resolve(JSON.parse(sanitized));
+          }
+        } catch {
+          resolve({});
+        }
+      });
+      req.on('error', reject);
+    });
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "MDM Integration Module",
+  "version": "1.0.0",
+  "description": "High-speed download accelerator, torrent interceptor, and duplicate ledger reminder for MDM",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "webNavigation",
+    "tabs",
+    "contextMenus",
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "notifications"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_end",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "MDM Download Accelerator"
+  },
+  "icons": {
+    "128": "icon.png"
+  }
+}
