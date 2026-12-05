@@ -394,11 +394,12 @@ export class DownloadLedger {
   /**
    * Get all active or historical downloads for dashboard
    */
-  listDownloads(limit = 100) {
-    const stmt = this.db.prepare(`
-      SELECT * FROM downloads ORDER BY id DESC LIMIT ?
-    `);
-    const rows = stmt.all(limit);
+  listDownloads(limit = null) {
+    const useLimit = typeof limit === 'number' && limit > 0;
+    const stmt = useLimit
+      ? this.db.prepare('SELECT * FROM downloads ORDER BY id DESC LIMIT ?')
+      : this.db.prepare('SELECT * FROM downloads ORDER BY id DESC');
+    const rows = useLimit ? stmt.all(limit) : stmt.all();
     const fixStmt = this.db.prepare('UPDATE downloads SET file_size = ? WHERE id = ?');
     for (const row of rows) {
       if ((row.file_size == null || row.file_size <= 1) && row.file_path && fs.existsSync(row.file_path)) {

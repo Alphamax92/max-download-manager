@@ -498,7 +498,10 @@ async function refreshLedger() {
 function updateTabCounters() {
   const activeCount = activeTasks.length;
   const completedCount = allDownloadsList.filter(d => d.status === 'completed').length;
-  const totalCount = allDownloadsList.length + activeCount;
+  const nonActiveHistCount = allDownloadsList.filter(dl =>
+    !activeTasks.some(t => t.filename === dl.filename && t.destinationPath === dl.file_path)
+  ).length;
+  const totalCount = nonActiveHistCount + activeCount;
 
   if (countActiveEl) countActiveEl.textContent = activeCount.toString();
   if (countCompletedEl) countCompletedEl.textContent = completedCount.toString();

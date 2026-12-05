@@ -969,7 +969,8 @@ export class RpcServer {
 
         // API Route: Download Ledger History
         if (pathname === '/api/downloads' && req.method === 'GET') {
-          const downloads = this.ledger.listDownloads(100);
+          const limitParam = parseInt(parsedUrl.searchParams.get('limit') || '', 10);
+          const downloads = this.ledger.listDownloads(limitParam > 0 ? limitParam : null);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify(downloads));
         }
