@@ -78,7 +78,7 @@ export class PreflightInspector {
       if (options.referer) headers['Referer'] = options.referer;
       if (options.cookie) headers['Cookie'] = options.cookie;
 
-      // Fast Range probe (bytes=0-0) with 2s timeout: simultaneously tests range support and retrieves exact total size
+      // Ultra-fast Range probe (bytes=0-0): simultaneously tests range support and retrieves exact total size
       let response;
       headers['Range'] = 'bytes=0-0';
       try {
@@ -86,7 +86,7 @@ export class PreflightInspector {
           method: 'GET', 
           headers, 
           redirect: 'follow',
-          signal: AbortSignal.timeout(2500)
+          signal: AbortSignal.timeout(1500)
         });
       } catch {
         // Fallback to quick HEAD request
@@ -95,20 +95,23 @@ export class PreflightInspector {
           method: 'HEAD', 
           headers, 
           redirect: 'follow',
-          signal: AbortSignal.timeout(2000)
+          signal: AbortSignal.timeout(1200)
         });
       }
 
       // If HEAD returned 403/405, retry with 1-byte Range request
       if (!response.ok && (response.status === 405 || response.status === 403)) {
+        try { await response.body?.cancel?.(); } catch {}
         headers['Range'] = 'bytes=0-0';
         response = await fetch(target, { 
           method: 'GET', 
           headers, 
           redirect: 'follow',
-          signal: AbortSignal.timeout(6000)
+          signal: AbortSignal.timeout(2500)
         });
       }
+
+      try { await response.body?.cancel?.(); } catch {}
 
       let contentLength = null;
       const contentRange = response.headers.get('content-range');

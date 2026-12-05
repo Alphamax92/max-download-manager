@@ -180,10 +180,13 @@ export class RpcServer {
     );
   }
 
-  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true }) {
+  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null }) {
     const settings = this.ledger.getSettings();
     const isTorrent = Boolean(url && url.startsWith('magnet:'));
-    const isStreaming = !isTorrent && (this._isStreamingTarget(url, mime) || Boolean(format && format !== 'best'));
+    // Only route actual streaming sites, manifests (.m3u8/.mpd), or explicit audio extraction to StreamExtractorTask;
+    // direct video file URLs with quality tags (e.g. 1080p MP4) use our instant 8-connection HTTP engine.
+    const isAudioConvert = format === 'audio' && !/\.mp3(\?.*)?$/i.test(url || '');
+    const isStreaming = !isTorrent && (this._isStreamingTarget(url, mime) || isAudioConvert);
 
     const resolvedCategory = category || (isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(filename, isTorrent));
     const resolvedDest = destinationPath
@@ -211,7 +214,8 @@ export class RpcServer {
         headers: referrer ? { Referer: referrer } : {},
         limiter: this.limiter,
         category: resolvedCategory,
-        description
+        description,
+        preflightResult
       });
       task.filename = path.basename(resolvedDest);
       task.url = url;
@@ -351,6 +355,7 @@ export class RpcServer {
       const probeTargetPromise = this.preflight.probe(url, { headers: referrer ? { Referer: referrer } : {} })
         .then((probe) => {
           if (probe) {
+            promptObj.preflightResult = probe;
             if (probe.fileSize && probe.fileSize > 1) {
               promptObj.fileSize = probe.fileSize;
             }
@@ -375,10 +380,10 @@ export class RpcServer {
           promptObj.probeDone = true;
         });
 
-      // Wait briefly (up to 450ms) so fast servers show exact size & duplicate status without delaying Chrome
+      // Wait briefly (50ms) for instant hits while dialog opens immediately and polls background probe
       await Promise.race([
         probeTargetPromise,
-        new Promise(r => setTimeout(r, 450))
+        new Promise(r => setTimeout(r, 50))
       ]);
     } else {
       promptObj.probeDone = true;
@@ -427,8 +432,10 @@ export class RpcServer {
             return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
           }
 
+          let cachedProbe = null;
           if (settings.duplicateCheck !== false && body.force !== true && this.onDownloadPrompt) {
             const probe = await this.preflight.probe(body.url, { headers: body.referrer ? { Referer: body.referrer } : {} }).catch(() => null);
+            cachedProbe = probe;
             if (probe && probe.isDuplicate) {
               const promptObj = await this._createDownloadPrompt({
                 url: body.url,
@@ -451,7 +458,8 @@ export class RpcServer {
             format: body.format || settings.defaultVideoQuality || 'best',
             referrer: body.referrer || '',
             mime: body.mime || '',
-            force: true
+            force: true,
+            preflightResult: cachedProbe
           });
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -464,6 +472,7 @@ export class RpcServer {
           const settings = this.ledger.getSettings();
           const rawFilename = this._extractFilename(body.url, body.filename, body.title);
           const chosenFormat = body.format || settings.defaultVideoQuality || 'best';
+          const isStreaming = this._isStreamingTarget(body.url, body.mime || '');
 
           if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
             const promptObj = await this._createDownloadPrompt({
@@ -472,7 +481,7 @@ export class RpcServer {
               title: body.title || '',
               format: chosenFormat,
               referrer: body.referrer || '',
-              isStreaming: true
+              isStreaming
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
@@ -651,7 +660,8 @@ export class RpcServer {
             description: body.description || null,
             connections: promptObj.connections,
             startPaused: action === 'later',
-            force: true
+            force: true,
+            preflightResult: finalUrl === promptObj.url ? (promptObj.preflightResult || null) : null
           });
 
           res.writeHead(200, { 'Content-Type': 'application/json' });

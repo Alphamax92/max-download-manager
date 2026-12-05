@@ -106,6 +106,19 @@ export class StreamExtractorTask extends EventEmitter {
       this.destinationPath = targetFile;
       this.filename = path.basename(targetFile);
 
+      const isDirectHls = /\.m3u8(\?.*)?$/i.test(this.url || '') && !isAudio;
+      if (isDirectHls && fs.existsSync(this.ffmpegBin)) {
+        try {
+          const res = await this._downloadWithFfmpeg(targetFile, myGen);
+          return resolve(res);
+        } catch (ffFastErr) {
+          if (myGen !== this._runGen || this.isPaused || this.isAborted) {
+            return resolve({ status: this.isAborted ? 'ABORTED' : 'PAUSED' });
+          }
+          console.warn('[MDM] Direct FFmpeg HLS fast path fell back to yt-dlp:', ffFastErr.message);
+        }
+      }
+
       if (fs.existsSync(this.ytDlpBin)) {
         try {
           const res = await this._downloadWithYtDlp(outputDir, cleanTitle, myGen);

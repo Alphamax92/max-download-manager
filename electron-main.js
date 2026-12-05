@@ -42,6 +42,7 @@ if (!gotTheLock) {
 } else {
   debugLog('Acquired single instance lock successfully!');
   let mainWindow = null;
+  let sparePromptWin = null;
   let tray = null;
   let isQuitting = false;
   let serverInstance = null;
@@ -228,13 +229,10 @@ if (!gotTheLock) {
     });
   }
 
-  function openPromptDialog(promptObj) {
-    debugLog('openPromptDialog called:', promptObj.id, 'isDuplicate:', promptObj.isDuplicate);
+  function createPromptBrowserWindow(isDup = false) {
     const iconPath = path.join(__dirname, 'assets', 'icon.png');
-    const isDup = Boolean(promptObj.isDuplicate);
     const isLight = appLedger && appLedger.getSettings().theme === 'light';
-
-    const dialogWin = new BrowserWindow({
+    return new BrowserWindow({
       width: isDup ? 520 : 590,
       height: isDup ? 310 : 370,
       resizable: false,
@@ -253,11 +251,51 @@ if (!gotTheLock) {
         webSecurity: false
       }
     });
+  }
 
-    dialogWin.once('ready-to-show', () => {
+  function prewarmPromptWindow() {
+    if (isQuitting || (sparePromptWin && !sparePromptWin.isDestroyed())) return;
+    try {
+      const win = createPromptBrowserWindow(false);
+      win.on('closed', () => {
+        if (sparePromptWin === win) sparePromptWin = null;
+      });
+      win.loadURL('http://127.0.0.1:8765/dialog.html').catch(() => {});
+      sparePromptWin = win;
+    } catch {}
+  }
+
+  function openPromptDialog(promptObj) {
+    debugLog('openPromptDialog called:', promptObj.id, 'isDuplicate:', promptObj.isDuplicate);
+    const isDup = Boolean(promptObj.isDuplicate);
+    const isLight = appLedger && appLedger.getSettings().theme === 'light';
+
+    let dialogWin = null;
+    const reused = Boolean(sparePromptWin && !sparePromptWin.isDestroyed());
+    if (reused) {
+      dialogWin = sparePromptWin;
+      sparePromptWin = null;
+      try {
+        dialogWin.setBackgroundColor(isLight ? '#F4F5F8' : '#101116');
+        dialogWin.setTitle(isDup ? 'Duplicate File Detected' : 'New Download Task');
+        dialogWin.setSize(isDup ? 520 : 590, isDup ? 310 : 370);
+        dialogWin.center();
+      } catch {}
+    } else {
+      dialogWin = createPromptBrowserWindow(isDup);
+    }
+
+    const showNow = () => {
+      if (!dialogWin || dialogWin.isDestroyed()) return;
       dialogWin.show();
       dialogWin.focus();
-    });
+    };
+
+    if (reused) {
+      dialogWin.webContents.once('did-finish-load', showNow);
+    } else {
+      dialogWin.once('ready-to-show', showNow);
+    }
 
     const url = `http://127.0.0.1:8765/dialog.html?id=${encodeURIComponent(promptObj.id)}`;
     dialogWin.loadURL(url).catch(() => {
@@ -265,6 +303,8 @@ if (!gotTheLock) {
         query: { id: promptObj.id }
       });
     });
+
+    setTimeout(() => prewarmPromptWindow(), 300);
   }
 
   // 3. Create System Tray Icon
@@ -319,6 +359,7 @@ if (!gotTheLock) {
     }
     createTray();
     createWindow({ show: !startHidden });
+    setTimeout(() => prewarmPromptWindow(), 600);
 
     app.on('activate', () => {
       showAndFocusWindow();
@@ -327,5 +368,8 @@ if (!gotTheLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    if (sparePromptWin && !sparePromptWin.isDestroyed()) {
+      try { sparePromptWin.destroy(); } catch {}
+    }
   });
 }

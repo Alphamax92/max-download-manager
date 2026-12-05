@@ -8,6 +8,9 @@ import { DynamicSupervisor } from './dynamic-supervisor.js';
 import { FileTracker } from '../ledger/file-tracker.js';
 import { MediaConverter } from './media-converter.js';
 
+const sharedHttpAgent = new http.Agent({ keepAlive: false, maxSockets: 64 });
+const sharedHttpsAgent = new https.Agent({ keepAlive: false, maxSockets: 64, maxCachedSessions: 64 });
+
 export class DownloadTask extends EventEmitter {
   /**
    * @param {Object} config
@@ -18,7 +21,7 @@ export class DownloadTask extends EventEmitter {
    * @param {number} [config.maxConnections=8]
    * @param {Object} [config.headers]
    */
-  constructor({ url, destinationPath, ledger, preflight, maxConnections = 8, headers = {}, limiter = null, category = 'General', description = null }) {
+  constructor({ url, destinationPath, ledger, preflight, maxConnections = 8, headers = {}, limiter = null, category = 'General', description = null, preflightResult = null }) {
     super();
     this.url = url;
     this.destinationPath = destinationPath;
@@ -29,6 +32,7 @@ export class DownloadTask extends EventEmitter {
     this.limiter = limiter;
     this.category = category;
     this.description = description;
+    this.preflightResult = preflightResult;
 
     this.sparseWriter = null;
     this.supervisor = null;
@@ -172,10 +176,18 @@ export class DownloadTask extends EventEmitter {
       try {
         this.emit('status', { state: 'PROBING' });
 
-        // Step 1: Preflight Probe
-        const probeResult = await this.preflight.probe(this.url, { headers: this.headers });
+        // Step 1: Reuse cached preflight result when already probed, avoiding duplicate network round-trips
+        const canReuseProbe = this.preflightResult && !this.preflightResult.error &&
+          (this.preflightResult.fileSize > 0 || this.preflightResult.finalUrl);
+        const probeResult = canReuseProbe
+          ? this.preflightResult
+          : await this.preflight.probe(this.url, { headers: this.headers });
         if (myGen !== this._runGen || this.isPaused || this.isAborted) {
           return resolve({ status: this.isAborted ? 'ABORTED' : 'PAUSED' });
+        }
+
+        if (probeResult && probeResult.finalUrl) {
+          this.url = probeResult.finalUrl;
         }
 
         if (probeResult.isDuplicate && !forceDownload) {
@@ -519,9 +531,10 @@ export class DownloadTask extends EventEmitter {
       }
 
       const transport = parsed.protocol === 'https:' ? https : http;
+      const agent = parsed.protocol === 'https:' ? sharedHttpsAgent : sharedHttpAgent;
       let activeRes = null;
       const req = transport.get(parsed, {
-        agent: false,
+        agent,
         headers: { ...headers, Connection: 'close' }
       }, (res) => {
         activeRes = res;
