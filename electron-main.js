@@ -46,10 +46,25 @@ if (!gotTheLock) {
   let tray = null;
   let isQuitting = false;
   let serverInstance = null;
+  let rpcServerObj = null;
   let appLedger = null;
 
-  app.on('second-instance', () => {
-    showAndFocusWindow();
+  function findTorrentArg(argv = []) {
+    for (const arg of argv) {
+      if (typeof arg !== 'string') continue;
+      if (arg.startsWith('magnet:')) return arg;
+      if (arg.toLowerCase().endsWith('.torrent') && fs.existsSync(arg)) return arg;
+    }
+    return null;
+  }
+
+  app.on('second-instance', (_event, commandLine) => {
+    const extInput = findTorrentArg(commandLine);
+    if (extInput && rpcServerObj && typeof rpcServerObj.handleExternalInput === 'function') {
+      rpcServerObj.handleExternalInput(extInput).catch(() => {});
+    } else {
+      showAndFocusWindow();
+    }
   });
 
   function showAndFocusWindow() {
@@ -153,6 +168,7 @@ if (!gotTheLock) {
           }
         }
       });
+      rpcServerObj = server;
       serverInstance = await server.start();
       debugLog('serverInstance started successfully');
     } catch (err) {
@@ -366,6 +382,11 @@ if (!gotTheLock) {
     createTray();
     createWindow({ show: !startHidden });
     setTimeout(() => prewarmPromptWindow(), 600);
+
+    const startupTorrent = findTorrentArg(process.argv);
+    if (startupTorrent && rpcServerObj && typeof rpcServerObj.handleExternalInput === 'function') {
+      rpcServerObj.handleExternalInput(startupTorrent).catch(() => {});
+    }
 
     app.on('activate', () => {
       showAndFocusWindow();

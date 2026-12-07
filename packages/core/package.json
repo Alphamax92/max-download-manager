@@ -8,5 +8,7 @@
     "mdm": "src/index.js",
     "mdm-native-host": "src/server/native-host.js"
   },
-  "dependencies": {}
+  "dependencies": {
+    "webtorrent": "^3.0.21"
+  }
 }

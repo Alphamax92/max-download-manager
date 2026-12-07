@@ -48,25 +48,55 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   const filename = downloadItem.filename || '';
   const cleanName = filename.split(/[/\\]/).pop() || '';
   const ext = cleanName.includes('.') ? cleanName.split('.').pop().toLowerCase() : '';
+  const mime = (downloadItem.mime || '').toLowerCase();
+  const isTorrentDownload = (
+    ext === 'torrent' ||
+    mime.includes('bittorrent') ||
+    /\.torrent(\?.*)?$/i.test(url)
+  );
 
-  // Ignore HTML/HTM page saves
-  if ((ext === 'html' || ext === 'htm') && (!downloadItem.mime || downloadItem.mime.includes('text/html'))) {
+  // Ignore HTML/HTM page saves (unless it's actually a torrent file)
+  if (!isTorrentDownload && (ext === 'html' || ext === 'htm') && (!mime || mime.includes('text/html'))) {
     suggest();
     return;
   }
 
-  // Send to MDM Desktop Engine with 2.5s timeout
-  fetch(`${MDM_API_BASE}/api/intercept`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      url,
-      filename: cleanName,
-      referrer: downloadItem.referrer || '',
-      mime: downloadItem.mime || ''
-    }),
-    signal: AbortSignal.timeout(2500)
-  }).then(res => {
+  const dispatchDownload = async () => {
+    let torrentBase64 = null;
+    if (isTorrentDownload && /^https?:\/\//i.test(url)) {
+      try {
+        const tRes = await fetch(url, { signal: AbortSignal.timeout(2500) });
+        if (tRes.ok) {
+          const buf = new Uint8Array(await tRes.arrayBuffer());
+          // Verify bencoded dictionary header ('d') so HTML error pages aren't misread
+          if (buf.length > 10 && buf[0] === 0x64) {
+            let binary = '';
+            for (let i = 0; i < buf.length; i += 0x8000) {
+              binary += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+            }
+            torrentBase64 = btoa(binary);
+          }
+        }
+      } catch {}
+    }
+
+    const res = await fetch(`${MDM_API_BASE}/api/intercept`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        filename: cleanName,
+        referrer: downloadItem.referrer || '',
+        mime: downloadItem.mime || '',
+        isTorrent: isTorrentDownload,
+        torrentBase64
+      }),
+      signal: AbortSignal.timeout(3000)
+    });
+    return res;
+  };
+
+  dispatchDownload().then(res => {
     if (res.ok) {
       suggest();
       chrome.downloads.cancel(downloadItem.id, () => {
@@ -535,7 +565,8 @@ try {
           body: JSON.stringify({
             url: targetUrl,
             referrer: tab ? tab.url : '',
-            filename: ''
+            filename: '',
+            isTorrent: /\.torrent(\?.*)?$/i.test(targetUrl)
           })
         }).catch(console.error);
       });

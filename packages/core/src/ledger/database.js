@@ -293,7 +293,6 @@ export class DownloadLedger {
       return this.db.prepare(`
         SELECT * FROM downloads 
         WHERE status IN ('in_progress', 'paused', 'queued', 'failed') 
-          AND info_hash IS NULL
         ORDER BY id ASC
       `).all();
     } catch {

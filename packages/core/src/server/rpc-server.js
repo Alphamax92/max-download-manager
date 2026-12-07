@@ -94,11 +94,14 @@ export class RpcServer {
         if (rec.task_type === 'stream') continue;
         // Skip dead 0-byte failed links without a file on disk unless queued/paused
         if (rec.status === 'failed' && (!rec.downloaded_bytes || rec.downloaded_bytes <= 0)) continue;
-        const task = DownloadTask.restoreFromRecord(rec, {
-          ledger: this.ledger,
-          preflight: this.preflight,
-          limiter: this.limiter
-        });
+        const isTorrentRec = rec.task_type === 'torrent' || rec.info_hash != null;
+        const task = isTorrentRec
+          ? TorrentTask.restoreFromRecord(rec, { ledger: this.ledger })
+          : DownloadTask.restoreFromRecord(rec, {
+              ledger: this.ledger,
+              preflight: this.preflight,
+              limiter: this.limiter
+            });
         // Interrupted in-progress tasks come back paused so user doesn't get surprised on launch, ready to Resume
         if (rec.status === 'in_progress') {
           this.ledger.updateStatus(rec.id, 'paused');
@@ -267,21 +270,88 @@ export class RpcServer {
     return { taskId, task };
   }
 
-  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null }) {
+  _isTorrentRequest({ url = '', filename = '', mime = '', isTorrent = false, torrentBase64 = null, preflightResult = null } = {}) {
+    if (isTorrent || torrentBase64 || (preflightResult && preflightResult.isTorrent)) return true;
+    const u = String(url || '').trim();
+    const f = String(filename || '').trim().toLowerCase();
+    const m = String(mime || '').trim().toLowerCase();
+    if (u.startsWith('magnet:')) return true;
+    if (m.includes('bittorrent')) return true;
+    if (f.endsWith('.torrent')) return true;
+    if (/\.torrent(\?.*)?$/i.test(u)) return true;
+    return false;
+  }
+
+  async handleExternalInput(rawInput) {
+    const input = String(rawInput || '').trim();
+    if (!input) return null;
     const settings = this.ledger.getSettings();
-    const isTorrent = Boolean(url && url.startsWith('magnet:'));
+    const isLocalTorrentFile = !input.startsWith('magnet:') && fs.existsSync(input) && /\.torrent$/i.test(input);
+    let filename = path.basename(input);
+    let torrentBase64 = null;
+    let displayTitle = filename.replace(/\.torrent$/i, '');
+
+    if (isLocalTorrentFile) {
+      try {
+        torrentBase64 = fs.readFileSync(input).toString('base64');
+      } catch {}
+    } else if (input.startsWith('magnet:')) {
+      const p = this.preflight.parseMagnet(input);
+      displayTitle = p.displayName || 'Torrent Download';
+      filename = displayTitle;
+    }
+
+    if (settings.askBeforeDownload !== false && this.onDownloadPrompt) {
+      return await this._createDownloadPrompt({
+        url: input,
+        filename,
+        title: displayTitle,
+        isTorrent: true,
+        torrentBase64
+      });
+    }
+
+    return this._launchDownloadTask({
+      url: input,
+      filename,
+      title: displayTitle,
+      isTorrent: true,
+      torrentBase64,
+      force: settings.duplicateCheck === false
+    });
+  }
+
+  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
+    const settings = this.ledger.getSettings();
+    const isTorrent = this._isTorrentRequest({ url, filename, mime, isTorrent: forceTorrent, torrentBase64, preflightResult });
+    const resolvedTorrentBase64 = torrentBase64 || (preflightResult && preflightResult.torrentBase64) || null;
     // Only route actual streaming sites, manifests (.m3u8/.mpd), or explicit audio extraction to StreamExtractorTask;
     // direct video file URLs with quality tags (e.g. 1080p MP4) use our instant 8-connection HTTP engine.
     const isAudioConvert = format === 'audio' && !/\.mp3(\?.*)?$/i.test(url || '');
     const isStreaming = !isTorrent && (this._isStreamingTarget(url, mime) || isAudioConvert);
 
-    const resolvedCategory = category || (isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(filename, isTorrent));
+    const cleanName = isTorrent ? (filename || title || 'Torrent Download').replace(/\.torrent$/i, '') : filename;
+    const resolvedCategory = category || (isTorrent ? 'Torrents' : (isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(cleanName, false)));
     const resolvedDest = destinationPath
-      ? FolderCategorizer.ensureUniquePath(destinationPath)
-      : FolderCategorizer.getDestinationPath(filename, isTorrent, resolvedCategory);
+      ? (isTorrent ? destinationPath : FolderCategorizer.ensureUniquePath(destinationPath))
+      : FolderCategorizer.getDestinationPath(cleanName, isTorrent, resolvedCategory);
 
     let task;
-    if (isStreaming) {
+    if (isTorrent) {
+      const destDir = path.dirname(resolvedDest);
+      task = new TorrentTask({
+        magnetUri: (url && url.startsWith('magnet:')) ? url : '',
+        torrentUrl: (url && !url.startsWith('magnet:')) ? url : '',
+        torrentBase64: resolvedTorrentBase64,
+        referrer: referrer || '',
+        destinationDir: destDir,
+        ledger: this.ledger,
+        sequential: false,
+        filename: (preflightResult && preflightResult.filename) || cleanName,
+        totalSize: (preflightResult && preflightResult.fileSize) || 0,
+        infoHash: (preflightResult && preflightResult.infoHash) || null
+      });
+    } else if (isStreaming) {
       task = new StreamExtractorTask({
         url,
         title: title || filename.replace(/\.[^.]+$/, ''),
@@ -386,19 +456,20 @@ export class RpcServer {
     }
   }
 
-  async _createDownloadPrompt({ url, filename, title = '', format = 'best', referrer = '', mime = '', isStreaming = false, connections = null }) {
+  async _createDownloadPrompt({ url, filename, title = '', format = 'best', referrer = '', mime = '', isStreaming = false, connections = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
     const settings = this.ledger.getSettings();
-    const isTorrent = Boolean(url && url.startsWith('magnet:'));
-    const category = isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(filename, isTorrent);
-    const destinationPath = FolderCategorizer.getDestinationPath(filename, isTorrent, category);
+    let isTorrent = this._isTorrentRequest({ url, filename, mime, isTorrent: forceTorrent, torrentBase64 });
+    const displayName = isTorrent ? (filename || title || 'Torrent Download').replace(/\.torrent$/i, '') : filename;
+    const category = isTorrent ? 'Torrents' : (isStreaming ? (format === 'audio' ? 'Music' : 'Video') : FolderCategorizer.getCategoryForFile(displayName, false));
+    const destinationPath = FolderCategorizer.getDestinationPath(displayName, isTorrent, category);
     const disk = this._getDiskSpace(path.dirname(destinationPath));
 
     const promptId = `prompt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const promptObj = {
       id: promptId,
       url,
-      title,
-      filename,
+      title: title || displayName,
+      filename: displayName,
       category,
       destinationPath,
       fileSize: null,
@@ -407,6 +478,7 @@ export class RpcServer {
       mime,
       isStreaming,
       isTorrent,
+      torrentBase64: torrentBase64 || null,
       connections: connections || settings.maxConnections || 8,
       isDuplicate: false,
       duplicateInfo: null,
@@ -418,35 +490,50 @@ export class RpcServer {
 
     this.pendingPrompts.set(promptId, promptObj);
 
-    // Quick synchronous pre-check against disk/ledger + background HTTP probe
-    if (settings.duplicateCheck !== false) {
+    // Quick synchronous pre-check against disk/ledger + background HTTP/.torrent probe
+    if (settings.duplicateCheck !== false || isTorrent) {
       const catDir = FolderCategorizer.getDirForCategory(category);
-      const exactDiskPath = path.join(catDir, filename);
-      if (filename && filename !== 'download.bin' && fs.existsSync(exactDiskPath)) {
+      const exactDiskPath = path.join(catDir, displayName);
+      if (displayName && displayName !== 'download.bin' && fs.existsSync(exactDiskPath)) {
         try {
           const st = fs.statSync(exactDiskPath);
           if (st.size > 0) {
             promptObj.isDuplicate = true;
             promptObj.duplicateInfo = {
-              title: `You already downloaded "${filename}"`,
+              title: `You already downloaded "${displayName}"`,
               description: `A file with this name already exists in your ${category} folder.`,
               location: exactDiskPath,
               state: 'EXISTS',
               existingSize: st.size,
-              filename
+              filename: displayName
             };
           }
         } catch {}
       }
 
-      const probeTargetPromise = this.preflight.probe(url, { headers: referrer ? { Referer: referrer } : {} })
+      const probeTargetPromise = this.preflight.probe(url, {
+        headers: referrer ? { Referer: referrer } : {},
+        torrentBase64: torrentBase64 || null
+      })
         .then((probe) => {
           if (probe) {
             promptObj.preflightResult = probe;
+            if (probe.isTorrent) {
+              isTorrent = true;
+              promptObj.isTorrent = true;
+              promptObj.category = 'Torrents';
+              if (probe.torrentBase64) promptObj.torrentBase64 = probe.torrentBase64;
+              const tName = probe.filename || promptObj.filename;
+              if (tName) {
+                promptObj.filename = tName;
+                promptObj.title = tName;
+                promptObj.destinationPath = FolderCategorizer.getDestinationPath(tName, true, 'Torrents');
+              }
+            }
             if (probe.fileSize && probe.fileSize > 1) {
               promptObj.fileSize = probe.fileSize;
             }
-            if (probe.filename && !title && (!filename || filename === 'download.bin')) {
+            if (!probe.isTorrent && probe.filename && !title && (!filename || filename === 'download.bin')) {
               promptObj.filename = probe.filename;
               promptObj.category = FolderCategorizer.getCategoryForFile(probe.filename, isTorrent);
               promptObj.destinationPath = FolderCategorizer.getDestinationPath(probe.filename, isTorrent, promptObj.category);
@@ -467,10 +554,10 @@ export class RpcServer {
           promptObj.probeDone = true;
         });
 
-      // Wait briefly (50ms) for instant hits while dialog opens immediately and polls background probe
+      // Wait briefly (50ms) for instant hits (or cached .torrent buffer) while dialog opens immediately
       await Promise.race([
         probeTargetPromise,
-        new Promise(r => setTimeout(r, 50))
+        new Promise(r => setTimeout(r, isTorrent && torrentBase64 ? 250 : 50))
       ]);
     } else {
       promptObj.probeDone = true;
@@ -518,7 +605,14 @@ export class RpcServer {
           }
           const settings = this.ledger.getSettings();
           const rawFilename = this._extractFilename(body.url, body.filename, body.title);
-          const isStreamingSite = this._isStreamingTarget(body.url, body.mime || '');
+          const isTorrent = this._isTorrentRequest({
+            url: body.url,
+            filename: rawFilename,
+            mime: body.mime || '',
+            isTorrent: body.isTorrent === true,
+            torrentBase64: body.torrentBase64 || null
+          });
+          const isStreamingSite = !isTorrent && this._isStreamingTarget(body.url, body.mime || '');
 
           if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
             const promptObj = await this._createDownloadPrompt({
@@ -528,15 +622,20 @@ export class RpcServer {
               format: body.format || settings.defaultVideoQuality || 'best',
               referrer: body.referrer || '',
               mime: body.mime || '',
-              isStreaming: isStreamingSite
+              isStreaming: isStreamingSite,
+              isTorrent,
+              torrentBase64: body.torrentBase64 || null
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
           }
 
           let cachedProbe = null;
-          if (settings.duplicateCheck !== false && body.force !== true && this.onDownloadPrompt) {
-            const probe = await this.preflight.probe(body.url, { headers: body.referrer ? { Referer: body.referrer } : {} }).catch(() => null);
+          if ((settings.duplicateCheck !== false || isTorrent) && body.force !== true && this.onDownloadPrompt) {
+            const probe = await this.preflight.probe(body.url, {
+              headers: body.referrer ? { Referer: body.referrer } : {},
+              torrentBase64: body.torrentBase64 || null
+            }).catch(() => null);
             cachedProbe = probe;
             if (probe && probe.isDuplicate) {
               const promptObj = await this._createDownloadPrompt({
@@ -546,7 +645,9 @@ export class RpcServer {
                 format: body.format || 'best',
                 referrer: body.referrer || '',
                 mime: body.mime || '',
-                isStreaming: isStreamingSite
+                isStreaming: isStreamingSite,
+                isTorrent: isTorrent || Boolean(probe.isTorrent),
+                torrentBase64: body.torrentBase64 || probe.torrentBase64 || null
               });
               res.writeHead(200, { 'Content-Type': 'application/json' });
               return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, duplicate: true }));
@@ -560,6 +661,8 @@ export class RpcServer {
             format: body.format || settings.defaultVideoQuality || 'best',
             referrer: body.referrer || '',
             mime: body.mime || '',
+            isTorrent,
+            torrentBase64: body.torrentBase64 || null,
             force: true,
             preflightResult: cachedProbe
           });
@@ -630,7 +733,8 @@ export class RpcServer {
           const body = await this.readJsonBody(req);
           const settings = this.ledger.getSettings();
           const rawFilename = this._extractFilename(body.url, body.filename, body.title);
-          const isStreaming = this._isStreamingTarget(body.url, '');
+          const isTorrent = this._isTorrentRequest({ url: body.url, filename: rawFilename, mime: body.mime || '', isTorrent: body.isTorrent === true, torrentBase64: body.torrentBase64 || null });
+          const isStreaming = !isTorrent && this._isStreamingTarget(body.url, '');
 
           if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
             const promptObj = await this._createDownloadPrompt({
@@ -639,8 +743,11 @@ export class RpcServer {
               title: body.title || '',
               format: body.format || settings.defaultVideoQuality || 'best',
               referrer: body.referrer || '',
+              mime: body.mime || '',
               connections: body.connections,
-              isStreaming
+              isStreaming,
+              isTorrent,
+              torrentBase64: body.torrentBase64 || null
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id, destinationPath: promptObj.destinationPath }));
@@ -653,6 +760,8 @@ export class RpcServer {
             format: body.format || 'best',
             destinationPath: body.destinationPath || '',
             connections: body.connections,
+            isTorrent,
+            torrentBase64: body.torrentBase64 || null,
             force: body.force === true || settings.duplicateCheck === false
           });
 
@@ -751,20 +860,6 @@ export class RpcServer {
             this.applySettings(saved);
           }
 
-          if (finalUrl.startsWith('magnet:')) {
-            const task = new TorrentTask({
-              magnetUri: finalUrl,
-              destinationDir: path.dirname(finalDest),
-              ledger: this.ledger,
-              sequential: false
-            });
-            if (action === 'start') {
-              task.start(true).catch(() => {});
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ ok: true, action, destinationPath: finalDest }));
-          }
-
           const started = this._launchDownloadTask({
             url: finalUrl,
             filename: finalFilename,
@@ -778,6 +873,8 @@ export class RpcServer {
             connections: promptObj.connections,
             startPaused: action === 'later',
             force: true,
+            isTorrent: Boolean(promptObj.isTorrent),
+            torrentBase64: promptObj.torrentBase64 || null,
             preflightResult: finalUrl === promptObj.url ? (promptObj.preflightResult || null) : null
           });
 
@@ -1038,16 +1135,9 @@ export class RpcServer {
           for (const rawUrl of urls) {
             const trimmed = String(rawUrl || '').trim();
             if (!trimmed) continue;
-            if (trimmed.startsWith('magnet:')) {
-              const torrentDir = FolderCategorizer.getDirForCategory('Torrents');
-              const t = new TorrentTask({ magnetUri: trimmed, destinationDir: torrentDir, ledger: this.ledger });
-              t.start(true).catch(() => {});
-              added.push({ url: trimmed, torrent: true });
-            } else {
-              const fname = this._extractFilename(trimmed, '', '');
-              const started = this._launchDownloadTask({ url: trimmed, filename: fname, force: true });
-              added.push({ url: trimmed, taskId: started.taskId, queued: Boolean(started.queued) });
-            }
+            const fname = this._extractFilename(trimmed, '', '');
+            const started = this._launchDownloadTask({ url: trimmed, filename: fname, force: true });
+            added.push({ url: trimmed, taskId: started.taskId, queued: Boolean(started.queued) });
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ ok: true, count: added.length, items: added }));
@@ -1135,35 +1225,41 @@ export class RpcServer {
           return res.end(JSON.stringify({ ok: true }));
         }
 
-        // API Route: Torrent Download
+        // API Route: Torrent Download (Magnet URI, .torrent URL, or Base64 .torrent file)
         if (pathname === '/api/torrent' && req.method === 'POST') {
           const body = await this.readJsonBody(req);
           const settings = this.ledger.getSettings();
-          const parsedMagnet = this.preflight.parseMagnet(body.magnetUri || '');
-          const rawName = parsedMagnet.displayName || 'Torrent Download';
+          const inputUrl = body.magnetUri || body.url || body.torrentUrl || '';
+          const parsedMagnet = inputUrl.startsWith('magnet:') ? this.preflight.parseMagnet(inputUrl) : null;
+          const rawName = (parsedMagnet && parsedMagnet.displayName) || body.filename || this._extractFilename(inputUrl, '', 'Torrent Download');
 
           if (settings.askBeforeDownload !== false && body.skipPrompt !== true && this.onDownloadPrompt) {
             const promptObj = await this._createDownloadPrompt({
-              url: body.magnetUri,
+              url: inputUrl,
               filename: rawName,
-              title: rawName,
-              isStreaming: false
+              title: rawName.replace(/\.torrent$/i, ''),
+              referrer: body.referrer || '',
+              isStreaming: false,
+              isTorrent: true,
+              torrentBase64: body.torrentBase64 || null
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ ok: true, prompted: true, promptId: promptObj.id }));
           }
 
-          const torrentDir = FolderCategorizer.getDirForCategory('Torrents');
-          const task = new TorrentTask({
-            magnetUri: body.magnetUri,
-            destinationDir: body.destinationDir || torrentDir,
-            ledger: this.ledger,
-            sequential: body.sequential === true
+          const started = this._launchDownloadTask({
+            url: inputUrl,
+            filename: rawName,
+            title: rawName.replace(/\.torrent$/i, ''),
+            referrer: body.referrer || '',
+            destinationPath: body.destinationDir ? path.join(body.destinationDir, rawName.replace(/\.torrent$/i, '')) : '',
+            isTorrent: true,
+            torrentBase64: body.torrentBase64 || null,
+            force: body.force === true
           });
 
-          const result = await task.start(body.force === true);
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify(result));
+          return res.end(JSON.stringify({ ok: true, taskId: started.taskId, destinationPath: started.destinationPath }));
         }
 
         // API Route: Probe target

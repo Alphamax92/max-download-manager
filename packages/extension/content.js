@@ -138,7 +138,7 @@ if (window.top === window) {
 
 // 1. Intercept Magnet Link Clicks
 document.addEventListener('click', (e) => {
-  const anchor = e.target.closest("a[href^='magnet:']");
+  const anchor = e.target && e.target.closest ? e.target.closest("a[href^='magnet:'], a[href*='magnet:?']") : null;
   if (anchor) {
     e.preventDefault();
     e.stopPropagation();
@@ -147,12 +147,16 @@ document.addEventListener('click', (e) => {
     console.log('[MDM] Intercepting magnet link:', magnetUri);
 
     anchor.style.transition = 'all 0.2s cubic-bezier(0.16, 1, 0.3, 1)';
-    const originalText = anchor.textContent;
-    anchor.textContent = 'Sent to MDM';
+    const originalHtml = anchor.innerHTML;
+    if (!anchor.querySelector('img, svg')) {
+      anchor.textContent = 'Sent to MDM';
+    }
 
     safeRuntimeSend({ type: 'CAPTURE_MAGNET', uri: magnetUri }, 4000, (response) => {
       setTimeout(() => {
-        anchor.textContent = originalText;
+        if (!anchor.querySelector('img, svg')) {
+          anchor.innerHTML = originalHtml;
+        }
       }, 1500);
 
       if (response && response.reminder && response.reminder.isDuplicate) {
