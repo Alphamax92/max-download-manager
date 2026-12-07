@@ -90,6 +90,31 @@ const tabTitles = new Map();
 const tabOrigins = new Map();
 const tabUrls = new Map();
 
+function notifyRefreshMatch(tabId, candidateUrl, rawFilename = '') {
+  if (!candidateUrl || candidateUrl.startsWith('http://127.0.0.1:8765')) return;
+  const send = (tabUrl) => {
+    fetch(`${MDM_API_BASE}/api/refresh-wait/match`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: candidateUrl, tabUrl: tabUrl || '', rawFilename }),
+      signal: AbortSignal.timeout(800)
+    }).catch(() => {});
+  };
+  const cached = tabId ? tabUrls.get(tabId) : '';
+  if (cached || !tabId || typeof chrome === 'undefined' || !chrome.tabs?.get) {
+    send(cached);
+  } else {
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime?.lastError) return send('');
+        send(tab && tab.url ? tab.url : '');
+      });
+    } catch {
+      send('');
+    }
+  }
+}
+
 function cleanTitle(raw) {
   if (!raw) return '';
   let str = String(raw).trim();
@@ -122,6 +147,7 @@ if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo.status === 'loading' || changeInfo.url) {
       clearTabStreams(tabId);
+      if (changeInfo.url) tabUrls.set(tabId, changeInfo.url);
     }
   });
 }
@@ -206,6 +232,7 @@ if (typeof chrome !== 'undefined' && chrome.webRequest && chrome.webRequest.onHe
         if (exactExisting) {
           exactExisting.url = url;
           exactExisting.frameId = details.frameId ?? exactExisting.frameId;
+          notifyRefreshMatch(details.tabId, url, exactExisting.rawFilename || '');
           return;
         }
 
@@ -322,6 +349,7 @@ if (typeof chrome !== 'undefined' && chrome.webRequest && chrome.webRequest.onHe
           streams[existingIdx].normalizedUrl = normalizedUrl;
           streams[existingIdx].frameId = details.frameId ?? streams[existingIdx].frameId;
           if (sizeStr) streams[existingIdx].sizeStr = sizeStr;
+          notifyRefreshMatch(details.tabId, url, streams[existingIdx].rawFilename || '');
           return;
         }
 
@@ -351,6 +379,8 @@ if (typeof chrome !== 'undefined' && chrome.webRequest && chrome.webRequest.onHe
           sizeStr,
           contentLength
         });
+
+        notifyRefreshMatch(details.tabId, url, rawFilename || 'video_stream');
 
         // Keep maximum 24 relevant streams per tab so multi-video layouts retain all streams
         if (streams.length > 24) streams.shift();

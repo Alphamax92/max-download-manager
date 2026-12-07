@@ -91,6 +91,12 @@ if (!gotTheLock) {
         onAction: (action, targetPath) => {
           try {
             debugLog('onAction called:', action, targetPath);
+            if (action === 'OPEN_EXTERNAL_URL' && targetPath && /^https?:\/\//i.test(targetPath)) {
+              shell.openExternal(targetPath).catch(() => {
+                spawn('cmd.exe', ['/c', 'start', '""', targetPath], { detached: true, stdio: 'ignore' });
+              });
+              return;
+            }
             const mdmBase = path.join(os.homedir(), 'Downloads', 'MDM');
             let finalTarget = targetPath ? path.normalize(targetPath) : '';
 

@@ -276,11 +276,16 @@ export class DownloadLedger {
     } catch {}
   }
 
-  updateUrl(id, newUrl) {
+  updateUrl(id, newUrl, newReferrer = null) {
     if (!id || !newUrl) return;
     const canonical = this.normalizeUrl(newUrl);
-    this.db.prepare('UPDATE downloads SET url = ?, canonical_url = ?, error_message = NULL, last_verified_at = ? WHERE id = ?')
-      .run(newUrl, canonical, Date.now(), id);
+    if (newReferrer) {
+      this.db.prepare('UPDATE downloads SET url = ?, canonical_url = ?, referrer = ?, error_message = NULL, last_verified_at = ? WHERE id = ?')
+        .run(newUrl, canonical, newReferrer, Date.now(), id);
+    } else {
+      this.db.prepare('UPDATE downloads SET url = ?, canonical_url = ?, error_message = NULL, last_verified_at = ? WHERE id = ?')
+        .run(newUrl, canonical, Date.now(), id);
+    }
   }
 
   listIncompleteDownloads() {

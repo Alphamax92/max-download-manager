@@ -706,6 +706,11 @@ function renderActiveTaskRow(task) {
     </td>
   `;
 
+  tr.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    showRowContextMenu(e, { type: 'active', task });
+  });
+
   ledgerTableBody.appendChild(tr);
 }
 
@@ -715,6 +720,14 @@ function renderCompletedRow(dl) {
   const sizeStr = formatBytes(dl.file_size);
   const category = getCategoryFromName(dl.filename, isTorrent);
   const isTsFile = (dl.filename || '').toLowerCase().endsWith('.ts');
+  const isCompleted = dl.status === 'completed';
+
+  let statusHtml = '<span class="badge-tag badge-completed">Complete</span>';
+  if (!isCompleted) {
+    if (dl.status === 'failed') statusHtml = '<span class="badge-tag badge-error">Failed</span>';
+    else if (dl.status === 'paused') statusHtml = '<span class="badge-tag badge-paused">Paused</span>';
+    else statusHtml = `<span class="badge-tag badge-queued">${escapeHtml(dl.status || 'Incomplete')}</span>`;
+  }
 
   tr.innerHTML = `
     <td>
@@ -728,27 +741,40 @@ function renderCompletedRow(dl) {
     </td>
     <td class="mono-cell">${sizeStr}</td>
     <td>
-      <span class="badge-tag badge-completed">Complete</span>
+      ${statusHtml}
     </td>
     <td class="mono-cell" style="color: var(--text-muted);">—</td>
     <td class="mono-cell" style="color: var(--text-muted);">—</td>
     <td style="text-align: right; white-space: nowrap;">
-      ${isTsFile ? `
+      ${!isCompleted && !isTorrent ? `
+        <button class="btn-action-icon btn-resume" onclick="openRefreshUrlModal(null, ${dl.id})" title="Refresh download address">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+          <span>Refresh</span>
+        </button>
+      ` : ''}
+      ${isTsFile && isCompleted ? `
         <button class="btn-action-icon btn-resume" onclick="convertTsById(${dl.id}, this)" title="Convert .ts to .mp4">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
           <span>To MP4</span>
         </button>
       ` : ''}
-      <button class="btn-action-icon btn-open" onclick="openFileById(${dl.id}, this)" title="Open file">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-        <span>Open</span>
-      </button>
+      ${isCompleted ? `
+        <button class="btn-action-icon btn-open" onclick="openFileById(${dl.id}, this)" title="Open file">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+          <span>Open</span>
+        </button>
+      ` : ''}
       <button class="btn-action-icon btn-folder" onclick="revealFolderById(${dl.id}, this)" title="Show in folder">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         <span>Folder</span>
       </button>
     </td>
   `;
+
+  tr.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    showRowContextMenu(e, { type: 'ledger', dl });
+  });
 
   ledgerTableBody.appendChild(tr);
 }
@@ -1154,8 +1180,10 @@ if (resetSettingsBtn) {
   });
 }
 
-// 9. Queue Controls, Refresh Expired Link & Batch Import Modals
+// 9. Queue Controls, IDM-Style Refresh Download Address & Batch Import Modals
 let activeRefreshTaskId = null;
+let activeRefreshLedgerId = null;
+let refreshWaitPollTimer = null;
 
 window.startQueue = async function() {
   await fetch(`${API_BASE}/api/queue/start-all`, { method: 'POST' });
@@ -1167,14 +1195,40 @@ window.pauseQueue = async function() {
   await pollActiveTelemetry();
 };
 
-window.openRefreshUrlModal = function(taskId) {
-  const task = activeTasks.find(t => t.id === taskId);
-  activeRefreshTaskId = taskId;
+function stopRefreshWaitPoll() {
+  if (refreshWaitPollTimer) {
+    clearInterval(refreshWaitPollTimer);
+    refreshWaitPollTimer = null;
+  }
+}
+
+window.openRefreshUrlModal = function(taskId, ledgerId = null) {
+  hideRowContextMenu();
+  const task = taskId ? activeTasks.find(t => t.id === taskId) : null;
+  const dl = (!task && ledgerId) ? allDownloadsList.find(d => d.id === Number(ledgerId)) : null;
+
+  activeRefreshTaskId = task ? task.id : null;
+  activeRefreshLedgerId = (task && task.ledgerId) ? task.ledgerId : (ledgerId || (dl ? dl.id : null));
+
   const overlay = document.getElementById('refreshUrlOverlay');
   const label = document.getElementById('refreshFileLabel');
   const input = document.getElementById('refreshUrlInput');
-  if (label && task) label.textContent = task.filename || 'Active download';
-  if (input) input.value = task ? (task.url || '') : '';
+  const refInput = document.getElementById('refreshReferrerInput');
+  const banner = document.getElementById('refreshWaitBanner');
+  const hint = document.getElementById('refreshStatusHint');
+  const openBtn = document.getElementById('btnOpenRefreshPage');
+
+  if (label) label.textContent = (task && task.filename) || (dl && dl.filename) || 'Download item';
+  if (input) input.value = (task && task.url) || (dl && dl.url) || '';
+  if (refInput) refInput.value = (task && task.referrer) || (dl && dl.referrer) || '';
+  if (banner) banner.style.display = 'none';
+  if (hint) hint.textContent = '';
+  if (openBtn) {
+    openBtn.disabled = false;
+    openBtn.textContent = 'Open Page';
+  }
+  stopRefreshWaitPoll();
+
   if (overlay) overlay.style.display = 'flex';
   if (input) {
     input.focus();
@@ -1183,29 +1237,171 @@ window.openRefreshUrlModal = function(taskId) {
 };
 
 window.closeRefreshUrlModal = function() {
+  stopRefreshWaitPoll();
+  fetch(`${API_BASE}/api/refresh-wait/cancel`, { method: 'POST' }).catch(() => {});
   const overlay = document.getElementById('refreshUrlOverlay');
   if (overlay) overlay.style.display = 'none';
   activeRefreshTaskId = null;
+  activeRefreshLedgerId = null;
+};
+
+window.startBrowserRefreshCapture = async function() {
+  const refInput = document.getElementById('refreshReferrerInput');
+  const urlInput = document.getElementById('refreshUrlInput');
+  const banner = document.getElementById('refreshWaitBanner');
+  const hint = document.getElementById('refreshStatusHint');
+  const openBtn = document.getElementById('btnOpenRefreshPage');
+
+  const referrer = refInput ? refInput.value.trim() : '';
+  const oldUrl = urlInput ? urlInput.value.trim() : '';
+
+  if (openBtn) {
+    openBtn.disabled = true;
+    openBtn.textContent = 'Waiting...';
+  }
+  if (banner) banner.style.display = 'flex';
+  if (hint) hint.textContent = 'Listening for link...';
+
+  try {
+    await fetch(`${API_BASE}/api/refresh-wait/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: activeRefreshTaskId,
+        ledgerId: activeRefreshLedgerId,
+        referrer,
+        oldUrl,
+        openBrowser: true
+      })
+    });
+
+    stopRefreshWaitPoll();
+    refreshWaitPollTimer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/refresh-wait/status`);
+        if (!res.ok) return;
+        const status = await res.json();
+        if (status.resolved) {
+          stopRefreshWaitPoll();
+          const overlay = document.getElementById('refreshUrlOverlay');
+          if (overlay) overlay.style.display = 'none';
+          activeRefreshTaskId = null;
+          activeRefreshLedgerId = null;
+          await pollActiveTelemetry();
+          await refreshLedger();
+        }
+      } catch {}
+    }, 400);
+  } catch {
+    if (hint) hint.textContent = 'Could not start capture';
+    if (openBtn) {
+      openBtn.disabled = false;
+      openBtn.textContent = 'Open Page';
+    }
+  }
 };
 
 window.submitRefreshUrl = async function() {
   const input = document.getElementById('refreshUrlInput');
+  const refInput = document.getElementById('refreshReferrerInput');
   const newUrl = input ? input.value.trim() : '';
-  if (!activeRefreshTaskId || !newUrl) return;
+  const newReferrer = refInput ? refInput.value.trim() : '';
+  if ((!activeRefreshTaskId && !activeRefreshLedgerId) || !newUrl) return;
   const btn = document.getElementById('confirmRefreshUrlBtn');
   if (btn) btn.disabled = true;
   try {
     await fetch(`${API_BASE}/api/refresh-url`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskId: activeRefreshTaskId, newUrl })
+      body: JSON.stringify({
+        taskId: activeRefreshTaskId,
+        ledgerId: activeRefreshLedgerId,
+        newUrl,
+        newReferrer
+      })
     });
     window.closeRefreshUrlModal();
     await pollActiveTelemetry();
+    await refreshLedger();
   } finally {
     if (btn) btn.disabled = false;
   }
 };
+
+function hideRowContextMenu() {
+  const menu = document.getElementById('rowContextMenu');
+  if (menu) menu.style.display = 'none';
+}
+
+function showRowContextMenu(e, item) {
+  const menu = document.getElementById('rowContextMenu');
+  if (!menu) return;
+  menu.innerHTML = '';
+
+  const addEntry = (label, onClick, { danger = false } = {}) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `row-context-item${danger ? ' danger' : ''}`;
+    btn.textContent = label;
+    btn.onclick = () => {
+      hideRowContextMenu();
+      onClick();
+    };
+    menu.appendChild(btn);
+  };
+  const addSep = () => {
+    const sep = document.createElement('div');
+    sep.className = 'row-context-sep';
+    menu.appendChild(sep);
+  };
+
+  if (item.type === 'active') {
+    const t = item.task;
+    if (t.isPaused || t.isQueued || (t.snapshot && t.snapshot.isError)) {
+      addEntry('Resume Download', () => resumeTask(t.id));
+    } else {
+      addEntry('Pause Download', () => pauseTask(t.id));
+    }
+    addEntry('Refresh Download Address', () => openRefreshUrlModal(t.id, t.ledgerId || null));
+    addSep();
+    if (t.url) {
+      addEntry('Copy Download URL', () => navigator.clipboard?.writeText(t.url).catch(() => {}));
+    }
+    addEntry('Cancel Download', () => cancelTask(t.id), { danger: true });
+  } else if (item.type === 'ledger') {
+    const dl = item.dl;
+    const isCompleted = dl.status === 'completed';
+    if (isCompleted) {
+      addEntry('Open File', () => openFileById(dl.id, null));
+    } else if (dl.info_hash == null) {
+      addEntry('Refresh Download Address', () => openRefreshUrlModal(null, dl.id));
+    }
+    addEntry('Show in Folder', () => revealFolderById(dl.id, null));
+    if (dl.url) {
+      addSep();
+      addEntry('Copy Download URL', () => navigator.clipboard?.writeText(dl.url).catch(() => {}));
+    }
+  }
+
+  menu.style.display = 'flex';
+  const mw = 220;
+  const mh = menu.offsetHeight || 160;
+  const x = Math.min(e.clientX, window.innerWidth - mw - 8);
+  const y = Math.min(e.clientY, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(8, x)}px`;
+  menu.style.top = `${Math.max(8, y)}px`;
+}
+
+document.addEventListener('click', (e) => {
+  const menu = document.getElementById('rowContextMenu');
+  if (menu && menu.style.display !== 'none' && !menu.contains(e.target)) {
+    hideRowContextMenu();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') hideRowContextMenu();
+});
 
 window.openBatchModal = function() {
   const overlay = document.getElementById('batchOverlay');

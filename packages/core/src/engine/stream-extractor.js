@@ -592,9 +592,10 @@ export class StreamExtractorTask extends EventEmitter {
     this.emit('status', { state: this.isQueued ? 'QUEUED' : 'PAUSED' });
   }
 
-  async refreshUrl(newUrl, autoResume = true) {
+  async refreshUrl(newUrl, autoResume = true, newReferrer = null) {
     if (!newUrl || this._completed) return;
     this.url = newUrl.trim();
+    if (newReferrer) this.referrer = newReferrer;
     this.isError = false;
     this.errorMessage = '';
     if (autoResume) {

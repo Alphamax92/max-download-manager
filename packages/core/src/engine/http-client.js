@@ -416,15 +416,20 @@ export class DownloadTask extends EventEmitter {
   /**
    * Updates the download URL (e.g. when a signed CDN link expired) and resumes from saved segments
    */
-  async refreshUrl(newUrl, autoResume = true) {
+  async refreshUrl(newUrl, autoResume = true, newReferrer = null) {
     if (!newUrl || this._completed) return;
     this.url = newUrl.trim();
+    this.preflightResult = null;
+    if (newReferrer) {
+      this.headers = { ...(this.headers || {}), Referer: newReferrer };
+    }
     this.isError = false;
     this.errorMessage = '';
     if (this.ledgerId && this.ledger) {
-      this.ledger.updateUrl(this.ledgerId, this.url);
+      this.ledger.updateUrl(this.ledgerId, this.url, newReferrer);
     }
     if (autoResume) {
+      this.isPaused = true;
       await this.resume();
     }
   }

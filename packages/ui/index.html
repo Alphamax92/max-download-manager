@@ -506,13 +506,13 @@
     </div>
   </div>
 
-  <!-- Refresh Expired Link Modal -->
+  <!-- Refresh Download Address Modal (IDM-style) -->
   <div id="refreshUrlOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="refreshUrlTitle" style="display: none;">
-    <div class="modal-panel" style="max-width: 500px;">
+    <div class="modal-panel" style="max-width: 520px;">
       <div class="modal-header">
         <div>
-          <h2 id="refreshUrlTitle" class="modal-title">Refresh Expired Link</h2>
-          <p class="modal-subtitle">Resume existing bytes on disk using a new download URL</p>
+          <h2 id="refreshUrlTitle" class="modal-title">Refresh Download Address</h2>
+          <p class="modal-subtitle">Open the source webpage to auto-capture a fresh link, or paste one manually</p>
         </div>
         <button type="button" class="btn-modal-close" onclick="closeRefreshUrlModal()" aria-label="Close">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -521,12 +521,34 @@
       <div class="modal-body">
         <div class="setting-row-vertical">
           <span class="setting-label" id="refreshFileLabel">File</span>
-          <label for="refreshUrlInput" class="setting-desc">Paste fresh URL (progress already on disk will be preserved)</label>
+        </div>
+
+        <div id="refreshWaitBanner" class="refresh-wait-banner" style="display: none;">
+          <div class="refresh-wait-head">
+            <span class="status-dot"></span>
+            <span>Waiting for new download link from Chrome...</span>
+          </div>
+          <p class="setting-desc" style="margin: 0;">Reload the webpage, play the video, or click Download in your browser. MDM will catch the new URL and resume automatically.</p>
+        </div>
+
+        <div class="setting-row-vertical">
+          <label for="refreshReferrerInput" class="setting-label">Source webpage (Referer)</label>
+          <div class="input-with-btn">
+            <input type="text" id="refreshReferrerInput" class="setting-input font-mono" placeholder="https://example.com/page-with-download" spellcheck="false" />
+            <button id="btnOpenRefreshPage" type="button" class="btn-primary" onclick="startBrowserRefreshCapture()" title="Open page in Chrome and wait for new download link">
+              Open Page
+            </button>
+          </div>
+          <span class="setting-desc">Click <strong>Open Page</strong> to launch Chrome in capture mode just like IDM.</span>
+        </div>
+
+        <div class="setting-row-vertical">
+          <label for="refreshUrlInput" class="setting-label">Or paste new direct URL</label>
           <input type="text" id="refreshUrlInput" class="setting-input font-mono" placeholder="https://..." spellcheck="false" />
         </div>
       </div>
       <div class="modal-footer">
-        <span></span>
+        <span id="refreshStatusHint" class="settings-save-status"></span>
         <div class="modal-footer-actions">
           <button type="button" class="btn-secondary" onclick="closeRefreshUrlModal()">Cancel</button>
           <button id="confirmRefreshUrlBtn" type="button" class="btn-primary" onclick="submitRefreshUrl()">Update &amp; Resume</button>
@@ -534,6 +556,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Row Context Menu -->
+  <div id="rowContextMenu" class="row-context-menu" role="menu" style="display: none;"></div>
 
   <!-- Batch URLs Import Modal -->
   <div id="batchOverlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="batchTitle" style="display: none;">

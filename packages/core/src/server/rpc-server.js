@@ -32,6 +32,8 @@ export class RpcServer {
     this.onSettingsChanged = onSettingsChanged;
     this.activeTasks = new Map();
     this.pendingPrompts = new Map();
+    this.pendingRefresh = null;
+    this.lastRefreshResult = null;
     this.uiDistPath = path.resolve(__dirname, '../../../ui');
     this.limiter = new BandwidthLimiter(0);
 
@@ -178,6 +180,91 @@ export class RpcServer {
       /\.(m3u8|mpd|ts)(\?.*)?$/i.test(url) ||
       Boolean(mime && (mime.includes('mpegurl') || mime.includes('video/mp2t')))
     );
+  }
+
+  _getActivePendingRefresh() {
+    if (!this.pendingRefresh) return null;
+    if (Date.now() - this.pendingRefresh.startedAt > 5 * 60 * 1000) {
+      this.pendingRefresh = null;
+      return null;
+    }
+    return this.pendingRefresh;
+  }
+
+  _doesStreamMatchRefresh(candidateUrl, tabUrl, candidateName, pending) {
+    if (!candidateUrl || !pending) return false;
+    try {
+      const cand = new URL(candidateUrl);
+      const old = new URL(pending.oldUrl || 'http://invalid.local/');
+
+      if (pending.referrer && tabUrl) {
+        try {
+          const refU = new URL(pending.referrer);
+          const tabU = new URL(tabUrl);
+          if (refU.origin !== tabU.origin) return false;
+          // Prefer same page path if referrer has one
+          if (refU.pathname && refU.pathname !== '/' && tabU.pathname !== refU.pathname) return false;
+        } catch {}
+      }
+
+      // 1. Exact path match on different host/token query (very common on signed CDN links)
+      const candStem = cand.pathname.split('/').pop() || '';
+      const oldStem = old.pathname.split('/').pop() || '';
+      if (candStem && oldStem && candStem.toLowerCase() === oldStem.toLowerCase()) return true;
+
+      // 2. Match target filename stem
+      const targetNameBase = (pending.filename || '').replace(/\.[^.]+$/, '').toLowerCase();
+      const candFileBase = (candidateName || candStem || '').replace(/\.[^.]+$/, '').toLowerCase();
+      if (targetNameBase && candFileBase && (candFileBase === targetNameBase || candFileBase.includes(targetNameBase))) {
+        return true;
+      }
+
+      // 3. Same referrer page + same file extension (e.g. .mp4 or .m3u8)
+      if (pending.referrer && tabUrl) {
+        const oldExt = (oldStem.split('.').pop() || '').toLowerCase();
+        const candExt = (candStem.split('.').pop() || '').toLowerCase();
+        if (oldExt && candExt && oldExt === candExt) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  async _applyRefreshToTask({ taskId, ledgerId = null, newUrl, newReferrer = '' }) {
+    let task = taskId ? this.activeTasks.get(taskId) : null;
+    if (!task && ledgerId) {
+      for (const [id, t] of this.activeTasks.entries()) {
+        if (t.ledgerId === Number(ledgerId)) {
+          task = t;
+          taskId = id;
+          break;
+        }
+      }
+    }
+    if (!task && ledgerId) {
+      const rec = this.ledger.getDownloadById(Number(ledgerId));
+      if (rec && rec.info_hash == null) {
+        task = DownloadTask.restoreFromRecord(rec, {
+          ledger: this.ledger,
+          preflight: this.preflight,
+          limiter: this.limiter
+        });
+        taskId = this._registerTask(task, `restored_${rec.id}`);
+      }
+    }
+    if (!task) return null;
+
+    if (task._lastSnapshot) {
+      task._lastSnapshot.isError = false;
+      task._lastSnapshot.errorMessage = '';
+    }
+    if (typeof task.refreshUrl === 'function') {
+      await task.refreshUrl(newUrl, true, newReferrer || null);
+    } else {
+      task.url = newUrl.trim();
+      if (newReferrer) task.headers = { ...(task.headers || {}), Referer: newReferrer };
+      await task.resume();
+    }
+    return { taskId, task };
   }
 
   _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null }) {
@@ -414,6 +501,21 @@ export class RpcServer {
         // API Route: Intercept from Chrome
         if (pathname === '/api/intercept' && req.method === 'POST') {
           const body = await this.readJsonBody(req);
+          const pendingRef = this._getActivePendingRefresh();
+          if (pendingRef && body.url && body.fromRefresh !== false) {
+            const applied = await this._applyRefreshToTask({
+              taskId: pendingRef.taskId,
+              ledgerId: pendingRef.ledgerId,
+              newUrl: body.url,
+              newReferrer: body.referrer || ''
+            });
+            if (applied) {
+              this.pendingRefresh = null;
+              this.lastRefreshResult = { taskId: applied.taskId, newUrl: body.url, resolvedAt: Date.now() };
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ ok: true, refreshed: true, taskId: applied.taskId }));
+            }
+          }
           const settings = this.ledger.getSettings();
           const rawFilename = this._extractFilename(body.url, body.filename, body.title);
           const isStreamingSite = this._isStreamingTarget(body.url, body.mime || '');
@@ -469,6 +571,21 @@ export class RpcServer {
         // API Route: Video Stream Extractor
         if (pathname === '/api/video-stream' && req.method === 'POST') {
           const body = await this.readJsonBody(req);
+          const pendingRef = this._getActivePendingRefresh();
+          if (pendingRef && body.url) {
+            const applied = await this._applyRefreshToTask({
+              taskId: pendingRef.taskId,
+              ledgerId: pendingRef.ledgerId,
+              newUrl: body.url,
+              newReferrer: body.referrer || ''
+            });
+            if (applied) {
+              this.pendingRefresh = null;
+              this.lastRefreshResult = { taskId: applied.taskId, newUrl: body.url, resolvedAt: Date.now() };
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              return res.end(JSON.stringify({ ok: true, refreshed: true, taskId: applied.taskId }));
+            }
+          }
           const settings = this.ledger.getSettings();
           const rawFilename = this._extractFilename(body.url, body.filename, body.title);
           const chosenFormat = body.format || settings.defaultVideoQuality || 'best';
@@ -718,8 +835,10 @@ export class RpcServer {
             }
             tasks.push({
               id,
+              ledgerId: task.ledgerId || null,
               filename: task.filename,
               url: task.url,
+              referrer: (task.headers && task.headers.Referer) || task.referrer || '',
               destinationPath: task.destinationPath,
               category: task.category,
               isPaused: Boolean(task.isPaused),
@@ -762,23 +881,124 @@ export class RpcServer {
         // API Route: Refresh Expired URL & Resume
         if (pathname === '/api/refresh-url' && req.method === 'POST') {
           const body = await this.readJsonBody(req);
-          const task = this.activeTasks.get(body.taskId);
-          if (!task || !body.newUrl) {
+          if ((!body.taskId && !body.ledgerId) || !body.newUrl) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ error: 'Task or newUrl missing' }));
           }
-          if (task._lastSnapshot) {
-            task._lastSnapshot.isError = false;
-            task._lastSnapshot.errorMessage = '';
+          const applied = await this._applyRefreshToTask({
+            taskId: body.taskId,
+            ledgerId: body.ledgerId,
+            newUrl: body.newUrl,
+            newReferrer: body.newReferrer || ''
+          });
+          if (!applied) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Task not found' }));
           }
-          if (typeof task.refreshUrl === 'function') {
-            await task.refreshUrl(body.newUrl, true);
-          } else {
-            task.url = body.newUrl.trim();
-            await task.resume();
+          if (this.pendingRefresh && (this.pendingRefresh.taskId === applied.taskId || this.pendingRefresh.ledgerId === body.ledgerId)) {
+            this.pendingRefresh = null;
           }
+          this.lastRefreshResult = { taskId: applied.taskId, newUrl: body.newUrl, resolvedAt: Date.now() };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, taskId: applied.taskId }));
+        }
+
+        // API Route: IDM-Style Browser Refresh Capture Workflow
+        if (pathname === '/api/refresh-wait/start' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          let referrer = (body.referrer || '').trim();
+          let oldUrl = (body.oldUrl || '').trim();
+          let filename = (body.filename || '').trim();
+
+          const existingTask = body.taskId ? this.activeTasks.get(body.taskId) : null;
+          if (existingTask) {
+            oldUrl = oldUrl || existingTask.url || '';
+            filename = filename || existingTask.filename || '';
+            referrer = referrer || (existingTask.headers && existingTask.headers.Referer) || existingTask.referrer || '';
+          } else if (body.ledgerId) {
+            const rec = this.ledger.getDownloadById(Number(body.ledgerId));
+            if (rec) {
+              oldUrl = oldUrl || rec.url || '';
+              filename = filename || rec.filename || '';
+              referrer = referrer || rec.referrer || '';
+            }
+          }
+
+          this.lastRefreshResult = null;
+          this.pendingRefresh = {
+            taskId: body.taskId || null,
+            ledgerId: body.ledgerId || null,
+            filename,
+            oldUrl,
+            referrer,
+            startedAt: Date.now()
+          };
+
+          const openUrl = (referrer && /^https?:\/\//i.test(referrer))
+            ? referrer
+            : (oldUrl && /^https?:\/\//i.test(oldUrl) ? oldUrl : '');
+
+          if (body.openBrowser !== false && openUrl) {
+            if (this.onAction) {
+              this.onAction('OPEN_EXTERNAL_URL', openUrl);
+            } else {
+              spawn('cmd.exe', ['/c', 'start', '""', openUrl], { detached: true, stdio: 'ignore' });
+            }
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, waiting: true, openedUrl: openUrl, pendingRefresh: this.pendingRefresh }));
+        }
+
+        if (pathname === '/api/refresh-wait/status' && req.method === 'GET') {
+          const active = this._getActivePendingRefresh();
+          const recentResolved = (this.lastRefreshResult && (Date.now() - this.lastRefreshResult.resolvedAt < 15000))
+            ? this.lastRefreshResult
+            : null;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({
+            waiting: Boolean(active),
+            pendingRefresh: active,
+            resolved: !active && Boolean(recentResolved),
+            lastResult: recentResolved
+          }));
+        }
+
+        if (pathname === '/api/refresh-wait/cancel' && req.method === 'POST') {
+          this.pendingRefresh = null;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ ok: true }));
+        }
+
+        if (pathname === '/api/refresh-wait/match' && req.method === 'POST') {
+          const pendingRef = this._getActivePendingRefresh();
+          if (!pendingRef) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ matched: false }));
+          }
+          const body = await this.readJsonBody(req);
+          if (!body.url || body.url === pendingRef.oldUrl) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ matched: false }));
+          }
+          if (!this._doesStreamMatchRefresh(body.url, body.tabUrl || '', body.rawFilename || '', pendingRef)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ matched: false }));
+          }
+          const applied = await this._applyRefreshToTask({
+            taskId: pendingRef.taskId,
+            ledgerId: pendingRef.ledgerId,
+            newUrl: body.url,
+            newReferrer: body.tabUrl || pendingRef.referrer || ''
+          });
+          if (!applied) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ matched: false }));
+          }
+          this.pendingRefresh = null;
+          this.lastRefreshResult = { taskId: applied.taskId, newUrl: body.url, resolvedAt: Date.now() };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ matched: true, taskId: applied.taskId, newUrl: body.url }));
         }
 
         // API Route: Queue Controls (Start All / Pause All / Batch Add)
