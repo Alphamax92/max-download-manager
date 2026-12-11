@@ -160,6 +160,33 @@ export class RpcServer {
 
   _isStreamingTarget(url, mime = '') {
     if (!url) return false;
+    const lowerMime = String(mime || '').toLowerCase();
+    if (lowerMime.includes('mpegurl') || lowerMime.includes('dash+xml') || lowerMime.includes('video/mp2t')) {
+      return true;
+    }
+
+    let pathname = url;
+    try {
+      pathname = new URL(url).pathname.toLowerCase();
+    } catch {
+      pathname = url.split('?')[0].split('#')[0].toLowerCase();
+    }
+
+    if (/\.(m3u8|mpd)$/i.test(pathname)) {
+      return true;
+    }
+
+    // Direct CDN media/binary files (e.g. vid-s1-n50-fr-cdn.eporner.com/.../file.mp4) must
+    // go through multi-connection HTTP range DownloadTask, never single-stream yt-dlp.
+    if (
+      /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|ts|m4a|mp3|aac|ogg|wav|flac|zip|rar|7z|tar|gz|iso|exe|msi|apk|pdf|bin)$/i.test(pathname) ||
+      lowerMime.startsWith('video/mp4') ||
+      lowerMime.startsWith('video/webm') ||
+      lowerMime.startsWith('application/octet-stream')
+    ) {
+      return false;
+    }
+
     return (
       url.includes('youtube.com') ||
       url.includes('youtu.be') ||
@@ -179,9 +206,7 @@ export class RpcServer {
       url.includes('internetchicks.com') ||
       url.includes('tapecontent.net') ||
       url.includes('streamtape.com') ||
-      url.includes('pimpbunny.com') ||
-      /\.(m3u8|mpd|ts)(\?.*)?$/i.test(url) ||
-      Boolean(mime && (mime.includes('mpegurl') || mime.includes('video/mp2t')))
+      url.includes('pimpbunny.com')
     );
   }
 

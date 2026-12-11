@@ -1,6 +1,20 @@
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+async function enableNtfsSparseFlag(filePath) {
+  if (process.platform !== 'win32') return false;
+  try {
+    await execFileAsync('fsutil', ['sparse', 'setflag', filePath, '1'], { windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * High-performance direct sparse-file writer.
@@ -17,6 +31,7 @@ export class SparseFileWriter {
     this.totalSize = totalSize;
     this.fileHandle = null;
     this.isOpen = false;
+    this.isSparse = false;
   }
 
   /**
@@ -32,9 +47,27 @@ export class SparseFileWriter {
     this.fileHandle = await fsp.open(this.destinationPath, 'w+');
     this.isOpen = true;
 
-    // Instantly expand file to target size (sparse allocation)
+    // Enable Windows NTFS sparse flag BEFORE truncate() so high-offset multi-connection
+    // writes do not stall synchronously waiting for OS ValidDataLength zero-filling.
     if (this.totalSize > 0) {
+      this.isSparse = await enableNtfsSparseFlag(this.destinationPath);
       await this.fileHandle.truncate(this.totalSize);
+    }
+  }
+
+  /**
+   * Dynamically expands file size (e.g. when Content-Length arrives on C0 GET response)
+   */
+  async ensureSize(totalSize) {
+    if (!totalSize || totalSize <= 0) return;
+    this.totalSize = totalSize;
+    if (!this.isOpen || !this.fileHandle) return;
+    if (!this.isSparse) {
+      this.isSparse = await enableNtfsSparseFlag(this.destinationPath);
+    }
+    const stat = await this.fileHandle.stat();
+    if (stat.size < totalSize) {
+      await this.fileHandle.truncate(totalSize);
     }
   }
 

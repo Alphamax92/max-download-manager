@@ -1,15 +1,49 @@
 import EventEmitter from 'node:events';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
 import { SparseFileWriter } from './sparse-writer.js';
 import { DynamicSupervisor } from './dynamic-supervisor.js';
 import { FileTracker } from '../ledger/file-tracker.js';
 import { MediaConverter } from './media-converter.js';
 
-const sharedHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128 });
-const sharedHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128 });
+const DNS_CACHE_TTL_MS = 60000;
+const dnsCache = new Map();
+
+function cachedLookup(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  const opts = options || {};
+  const key = `${hostname}:${opts.family || 0}:${opts.all ? 1 : 0}:${opts.hints || 0}`;
+  const hit = dnsCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    if (opts.all) {
+      return process.nextTick(callback, null, hit.addresses.slice());
+    }
+    return process.nextTick(callback, null, hit.address, hit.family);
+  }
+
+  dns.lookup(hostname, opts, (err, address, family) => {
+    if (!err) {
+      dnsCache.set(key, opts.all
+        ? { addresses: Array.isArray(address) ? address.slice() : [], expiresAt: Date.now() + DNS_CACHE_TTL_MS }
+        : { address, family, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+    }
+    if (opts.all) {
+      callback(err, address);
+    } else {
+      callback(err, address, family);
+    }
+  });
+}
+
+const sharedHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128, lookup: cachedLookup });
+const sharedHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128, lookup: cachedLookup });
 const WRITE_COALESCE_BYTES = 262144; // 256 KB per disk write flush (reduces NTFS/libuv syscall overhead ~16x)
 
 export class DownloadTask extends EventEmitter {
@@ -49,6 +83,8 @@ export class DownloadTask extends EventEmitter {
     this._wasRestored = false;
     this._lastCheckpointAt = 0;
     this._workersActive = 0;
+    this._workerSeq = 0;
+    this._resolvedRedirectUrl = false;
     this._runGen = 0;
     this._resolve = null;
     this._reject = null;
@@ -175,14 +211,18 @@ export class DownloadTask extends EventEmitter {
       const myGen = ++this._runGen;
 
       try {
-        this.emit('status', { state: 'PROBING' });
-
-        // Step 1: Reuse cached preflight result when already probed, avoiding duplicate network round-trips
+        // Step 1: IDM-style zero-probe fast start when duplicate check isn't blocking:
+        // start C0 directly on a normal GET and spawn C1..CN from C0's response headers.
         const canReuseProbe = this.preflightResult && !this.preflightResult.error &&
           (this.preflightResult.fileSize > 0 || this.preflightResult.finalUrl);
-        const probeResult = canReuseProbe
-          ? this.preflightResult
-          : await this.preflight.probe(this.url, { headers: this.headers });
+        let probeResult = null;
+        if (canReuseProbe) {
+          probeResult = this.preflightResult;
+        } else if (!forceDownload) {
+          this.emit('status', { state: 'PROBING' });
+          probeResult = await this.preflight.probe(this.url, { headers: this.headers });
+        }
+
         if (myGen !== this._runGen || this.isPaused || this.isAborted) {
           return resolve({ status: this.isAborted ? 'ABORTED' : 'PAUSED' });
         }
@@ -191,7 +231,7 @@ export class DownloadTask extends EventEmitter {
           this.url = probeResult.finalUrl;
         }
 
-        if (probeResult.isDuplicate && !forceDownload) {
+        if (probeResult && probeResult.isDuplicate && !forceDownload) {
           this.emit('duplicateDetected', {
             probeResult,
             actions: probeResult.message.actions,
@@ -200,10 +240,15 @@ export class DownloadTask extends EventEmitter {
           return resolve({ status: 'DUPLICATE_HALTED', probeResult });
         }
 
-        const totalSize = probeResult.fileSize || 0;
+        const totalSize = (probeResult && probeResult.fileSize) || 0;
         this.totalSize = totalSize;
-        const supportsRanges = probeResult.supportsRanges !== false;
-        const filename = this.filename || probeResult.filename || 'download.bin';
+        const supportsRanges = probeResult ? (probeResult.supportsRanges !== false) : true;
+        let urlName = 'download.bin';
+        try {
+          const base = decodeURIComponent(new URL(this.url).pathname.split('/').pop() || '');
+          if (base) urlName = base;
+        } catch {}
+        const filename = this.filename || (probeResult && probeResult.filename) || (this.destinationPath ? path.basename(this.destinationPath) : '') || urlName;
 
         // Step 2: Record or update in Ledger
         if (this.ledgerId) {
@@ -218,8 +263,8 @@ export class DownloadTask extends EventEmitter {
             filename,
             filePath: this.destinationPath,
             fileSize: totalSize,
-            etag: probeResult.etag,
-            lastModified: probeResult.lastModified,
+            etag: probeResult?.etag || null,
+            lastModified: probeResult?.lastModified || null,
             status: 'in_progress',
             description: this.description,
             referrer: this.headers?.Referer || null,
@@ -266,11 +311,17 @@ export class DownloadTask extends EventEmitter {
 
   _spawnWorkers(gen = this._runGen) {
     if (gen !== this._runGen || this.isAborted || this.isPaused || !this.supervisor || this.supervisor.isCompleted) return;
-    const effectiveConnections = this.supervisor.maxConnections || this.maxConnections;
-    const toSpawn = Math.max(0, effectiveConnections - this._workersActive);
+    if (this._workersActive === 0) {
+      this._workerSeq = 0;
+    }
+    const targetConnections = (!this.totalSize || this.totalSize <= 1)
+      ? 1
+      : (this.supervisor.maxConnections || this.maxConnections);
+    const toSpawn = Math.max(0, targetConnections - this._workersActive);
     for (let i = 0; i < toSpawn; i++) {
+      const workerId = this._workerSeq++;
       this._workersActive++;
-      this.runWorker(i, gen)
+      this.runWorker(workerId, gen)
         .catch(() => {})
         .finally(() => {
           this._workersActive = Math.max(0, this._workersActive - 1);
@@ -554,6 +605,7 @@ export class DownloadTask extends EventEmitter {
       let activeRes = null;
       const req = transport.get(parsed, {
         agent,
+        lookup: cachedLookup,
         autoSelectFamilyAttemptTimeout: 100,
         highWaterMark: 262144,
         headers: { ...headers, Connection: forceFreshSocket ? 'close' : 'keep-alive' }
@@ -564,7 +616,7 @@ export class DownloadTask extends EventEmitter {
           const nextUrl = new URL(res.headers.location, targetUrl).href;
           return this._openRawStream(nextUrl, headers, controller, redirectsLeft - 1, forceFreshSocket).then(resolve, reject);
         }
-        resolve({ req, res });
+        resolve({ req, res, finalUrl: parsed.href });
       });
 
       const connectTimer = setTimeout(() => {
@@ -635,7 +687,7 @@ export class DownloadTask extends EventEmitter {
     };
 
     try {
-      const { req, res } = await this._openRawStream(this.url, reqHeaders, controller, 5, forceFreshSocket);
+      const { req, res, finalUrl } = await this._openRawStream(this.url, reqHeaders, controller, 5, forceFreshSocket);
       streamRef = { req, res, controller };
       this._activeStreams.add(streamRef);
 
@@ -650,6 +702,11 @@ export class DownloadTask extends EventEmitter {
         throw new Error(`HTTP ${res.statusCode} downloading range ${rangeHeader}`);
       }
 
+      if (workerId === 0 && finalUrl && finalUrl !== this.url && !this._resolvedRedirectUrl) {
+        this._resolvedRedirectUrl = true;
+        this.url = finalUrl;
+      }
+
       // If server does not support ranges and returned 200 OK for a non-zero worker, exit gracefully
       if (res.statusCode === 200 && workerId > 0) {
         try { res.destroy(); } catch {}
@@ -657,10 +714,13 @@ export class DownloadTask extends EventEmitter {
         return;
       }
 
-      // Dynamic size discovery fallback only before any splits have occurred
+      // Dynamic size discovery from C0 response headers (200 OK + Accept-Ranges or 206)
       if ((!this.totalSize || this.totalSize <= 1) && this.supervisor && this.supervisor.segments.length === 1) {
         const cr = res.headers['content-range'];
         const cl = res.headers['content-length'];
+        const acceptRanges = String(res.headers['accept-ranges'] || '').toLowerCase();
+        const canSplit = res.statusCode === 206 || acceptRanges === 'bytes' || Boolean(cr);
+
         let discoveredSize = 0;
         if (cr) {
           const match = String(cr).match(/\/(\d+)/);
@@ -675,14 +735,21 @@ export class DownloadTask extends EventEmitter {
             this.ledger.updateSize(this.ledgerId, discoveredSize);
           }
           this.supervisor.totalSize = discoveredSize;
+          this.supervisor.maxConnections = canSplit ? this.maxConnections : 1;
           if (this.supervisor.segments[0]) {
             this.supervisor.segments[0].endOffset = discoveredSize - 1;
           }
           if (this.sparseWriter) {
-            this.sparseWriter.totalSize = discoveredSize;
+            await this.sparseWriter.ensureSize(discoveredSize);
+            if (gen !== this._runGen || this.isAborted || this.isPaused) {
+              try { res.destroy(); } catch {}
+              try { req.destroy(); } catch {}
+              return;
+            }
           }
           this.supervisor.emit('segmentsUpdated', this.supervisor.getSnapshot());
-          if (res.statusCode === 206 && gen === this._runGen && !this.isPaused && !this.isAborted) {
+          this.emit('status', { state: 'DOWNLOADING', totalSize: discoveredSize, connections: this.supervisor.maxConnections });
+          if (canSplit && gen === this._runGen && !this.isPaused && !this.isAborted) {
             this._spawnWorkers(gen);
           }
         }
@@ -755,6 +822,14 @@ export class DownloadTask extends EventEmitter {
       }
 
       if (gen === this._runGen && !this.isAborted && !this.isPaused) {
+        if ((!this.totalSize || this.totalSize <= 1) && segment.endOffset === 0 && segment.currentOffset > 0) {
+          this.totalSize = segment.currentOffset;
+          this.supervisor.totalSize = segment.currentOffset;
+          segment.endOffset = segment.currentOffset - 1;
+          if (this.ledger && this.ledgerId) {
+            this.ledger.updateSize(this.ledgerId, this.totalSize);
+          }
+        }
         if (segment.endOffset > 0 && segment.currentOffset + 2048 < segment.endOffset) {
           throw new Error('Premature stream end before segment completion');
         }
