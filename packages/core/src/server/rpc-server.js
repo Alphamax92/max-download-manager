@@ -92,7 +92,7 @@ export class RpcServer {
       const incomplete = this.ledger.listIncompleteDownloads();
       for (const rec of incomplete) {
         if (rec.task_type === 'stream') continue;
-        // Skip dead 0-byte failed links without a file on disk unless queued/paused
+        // Skip 0-byte dead failed links in active queue (they remain visible in the Failed tab from ledger)
         if (rec.status === 'failed' && (!rec.downloaded_bytes || rec.downloaded_bytes <= 0)) continue;
         const isTorrentRec = rec.task_type === 'torrent' || rec.info_hash != null;
         const task = isTorrentRec
@@ -413,11 +413,31 @@ export class RpcServer {
         this._pumpQueue();
       }
     }).catch((err) => {
+      const msg = (err && err.message) ? err.message : 'Download failed';
+      task.isError = true;
+      task.errorMessage = msg;
       task._lastSnapshot = {
         ...(task._lastSnapshot || {}),
         isError: true,
-        errorMessage: err.message || 'Download failed'
+        errorMessage: msg
       };
+      if (this.ledger) {
+        if (!task.ledgerId) {
+          task.ledgerId = this.ledger.recordDownload({
+            url: task.url || url,
+            filename: task.filename || cleanName,
+            filePath: task.destinationPath || resolvedDest,
+            fileSize: task.totalSize || 0,
+            status: 'failed',
+            description: description || null,
+            referrer: referrer || null,
+            taskType: isTorrent ? 'torrent' : (isStreaming ? 'stream' : 'http'),
+            category: resolvedCategory,
+            maxConnections: task.maxConnections || 8
+          });
+        }
+        this.ledger.saveCheckpoint(task.ledgerId, { status: 'failed', errorMessage: msg });
+      }
       this._pumpQueue();
     });
 
@@ -1210,6 +1230,77 @@ export class RpcServer {
             }
           });
           return;
+        }
+
+        // API Route: Retry Failed Ledger Record
+        if (pathname === '/api/retry' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          if (body.taskId && this.activeTasks.has(body.taskId)) {
+            const t = this.activeTasks.get(body.taskId);
+            if (t._lastSnapshot) {
+              t._lastSnapshot.isError = false;
+              t._lastSnapshot.errorMessage = '';
+            }
+            await t.resume();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ ok: true, taskId: body.taskId }));
+          }
+          const rec = body.ledgerId ? this.ledger.getDownloadById(Number(body.ledgerId)) : null;
+          if (!rec) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Download record not found' }));
+          }
+          const isTorrentRec = rec.task_type === 'torrent' || rec.info_hash != null;
+          const restored = isTorrentRec
+            ? TorrentTask.restoreFromRecord(rec, { ledger: this.ledger })
+            : (rec.task_type === 'stream'
+                ? new StreamExtractorTask({
+                    url: rec.url,
+                    title: rec.filename.replace(/\.[^.]+$/, ''),
+                    format: rec.format || 'best',
+                    referrer: rec.referrer || '',
+                    destinationPath: rec.file_path,
+                    category: rec.category || 'Video',
+                    ledger: this.ledger
+                  })
+                : DownloadTask.restoreFromRecord(rec, { ledger: this.ledger, preflight: this.preflight, limiter: this.limiter }));
+          if (rec.task_type === 'stream') restored.ledgerId = rec.id;
+          const taskId = this._registerTask(restored, `restored_${rec.id}`);
+          restored.isError = false;
+          restored.errorMessage = '';
+          restored.isPaused = true;
+          restored.resume().catch(() => {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, taskId }));
+        }
+
+        // API Route: Delete Single Failed/Ledger Item or Clear All Failed
+        if (pathname === '/api/downloads/delete' && req.method === 'POST') {
+          const body = await this.readJsonBody(req);
+          if (body.id) {
+            for (const [tid, t] of this.activeTasks.entries()) {
+              if (t.ledgerId === Number(body.id)) {
+                try { t.abort(); } catch {}
+                this.activeTasks.delete(tid);
+              }
+            }
+            this.ledger.deleteDownload(body.id);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+
+        if (pathname === '/api/downloads/clear-failed' && req.method === 'POST') {
+          for (const [tid, t] of Array.from(this.activeTasks.entries())) {
+            const isErr = Boolean(t.isError || (t._lastSnapshot && t._lastSnapshot.isError));
+            if (isErr) {
+              try { t.abort(); } catch {}
+              this.activeTasks.delete(tid);
+            }
+          }
+          const removed = this.ledger.clearFailedDownloads();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, removed }));
         }
 
         // API Route: Cancel Task

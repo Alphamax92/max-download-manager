@@ -322,6 +322,21 @@ export class DownloadLedger {
     } catch {}
   }
 
+  deleteDownload(id) {
+    if (!id) return;
+    try {
+      this.db.prepare('DELETE FROM downloads WHERE id = ?').run(Number(id));
+    } catch {}
+  }
+
+  clearFailedDownloads() {
+    try {
+      return this.db.prepare("DELETE FROM downloads WHERE status IN ('failed', 'cancelled')").run().changes;
+    } catch {
+      return 0;
+    }
+  }
+
   /**
    * Update current verified location when moved or renamed
    */

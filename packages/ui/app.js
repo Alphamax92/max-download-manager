@@ -17,6 +17,7 @@ const speedCtx = speedCanvas.getContext('2d');
 const ledgerTableBody = document.getElementById('ledgerTableBody');
 const countActiveEl = document.getElementById('countActive');
 const countCompletedEl = document.getElementById('countCompleted');
+const countFailedEl = document.getElementById('countFailed');
 const countAllEl = document.getElementById('countAll');
 
 let speedHistory = new Array(50).fill(0);
@@ -413,6 +414,14 @@ function updateLiveTableCells() {
         badgeEl.textContent = 'Failed';
         badgeEl.title = snap.errorMessage || 'Download error';
       }
+      const subEl = row.querySelector('.file-meta-sub');
+      if (subEl) {
+        const cat = task.category || 'File';
+        const reason = snap.errorMessage || 'Download error';
+        subEl.textContent = `${cat} • ${reason}`;
+        subEl.title = reason;
+        subEl.classList.add('is-error');
+      }
       if (actionCell && actionCell.dataset.state !== 'error') {
         actionCell.dataset.state = 'error';
         actionCell.innerHTML = `
@@ -462,6 +471,11 @@ function updateLiveTableCells() {
         `;
       }
     } else {
+      const subEl = row.querySelector('.file-meta-sub');
+      if (subEl && subEl.classList.contains('is-error')) {
+        subEl.classList.remove('is-error');
+        subEl.textContent = task.category || 'File';
+      }
       if (badgeEl) {
         badgeEl.className = 'badge-tag badge-in_progress';
         badgeEl.textContent = 'Downloading';
@@ -495,9 +509,19 @@ async function refreshLedger() {
   }
 }
 
+function getFailedItemsCombined() {
+  const erroredActive = activeTasks.filter(t => Boolean(t.snapshot && t.snapshot.isError));
+  const ledgerFailed = allDownloadsList.filter(d => {
+    if (d.status !== 'failed') return false;
+    return !erroredActive.some(t => (t.ledgerId && t.ledgerId === d.id) || (t.filename === d.filename && t.destinationPath === d.file_path));
+  });
+  return { erroredActive, ledgerFailed, total: erroredActive.length + ledgerFailed.length };
+}
+
 function updateTabCounters() {
   const activeCount = activeTasks.length;
   const completedCount = allDownloadsList.filter(d => d.status === 'completed').length;
+  const failedInfo = getFailedItemsCombined();
   const nonActiveHistCount = allDownloadsList.filter(dl =>
     !activeTasks.some(t => t.filename === dl.filename && t.destinationPath === dl.file_path)
   ).length;
@@ -505,6 +529,10 @@ function updateTabCounters() {
 
   if (countActiveEl) countActiveEl.textContent = activeCount.toString();
   if (countCompletedEl) countCompletedEl.textContent = completedCount.toString();
+  if (countFailedEl) {
+    countFailedEl.textContent = failedInfo.total.toString();
+    countFailedEl.classList.toggle('has-errors', failedInfo.total > 0);
+  }
   if (countAllEl) countAllEl.textContent = totalCount.toString();
 }
 
@@ -531,6 +559,36 @@ function renderEmptyState(title, desc = '') {
 
 function renderFilteredLedger() {
   ledgerTableBody.innerHTML = '';
+  const failedToolbar = document.getElementById('failedToolbar');
+  const failedSummaryLabel = document.getElementById('failedSummaryLabel');
+  if (failedToolbar) failedToolbar.style.display = 'none';
+
+  if (currentTab === 'failed') {
+    const { erroredActive, ledgerFailed } = getFailedItemsCombined();
+    const matchActive = erroredActive.filter(t => matchesSearchQuery(t.filename, t.category));
+    const matchHist = ledgerFailed.filter(d => {
+      const cat = getCategoryFromName(d.filename, d.info_hash != null);
+      return matchesSearchQuery(d.filename, cat);
+    });
+    const totalVisible = matchActive.length + matchHist.length;
+    if (failedToolbar && (erroredActive.length + ledgerFailed.length) > 0) {
+      failedToolbar.style.display = 'flex';
+      if (failedSummaryLabel) {
+        const total = erroredActive.length + ledgerFailed.length;
+        failedSummaryLabel.textContent = `${total} failed ${total === 1 ? 'download' : 'downloads'}`;
+      }
+    }
+    if (totalVisible === 0) {
+      renderEmptyState(
+        searchQuery ? 'No matching failed downloads' : 'No failed downloads',
+        searchQuery ? 'Try clearing the search box' : 'Any interrupted, 403/404, or errored downloads will appear here for retry or URL refresh'
+      );
+      return;
+    }
+    matchActive.forEach(task => renderActiveTaskRow(task));
+    matchHist.forEach(dl => renderCompletedRow(dl));
+    return;
+  }
 
   if (currentTab === 'active') {
     const filteredActive = activeTasks.filter(t => {
@@ -662,6 +720,8 @@ function renderActiveTaskRow(task) {
   }
 
   const refreshBtnHtml = `<button class="btn-action-icon btn-folder" onclick="openRefreshUrlModal('${task.id}')" title="Refresh expired link"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg></button>`;
+  const errReason = isError ? (snap.errorMessage || 'Download error') : '';
+  const subLabel = errReason ? `${category} • ${errReason}` : category;
 
   tr.innerHTML = `
     <td>
@@ -669,7 +729,7 @@ function renderActiveTaskRow(task) {
         <div class="file-icon">${getCategoryIconSvg(category, isTorrent)}</div>
         <div class="file-title-stack">
           <div class="file-meta-name" title="${escapeHtml(task.filename)}">${escapeHtml(task.filename)}</div>
-          <div class="file-meta-sub">${escapeHtml(category)}</div>
+          <div class="file-meta-sub${errReason ? ' is-error' : ''}" title="${escapeHtml(errReason || category)}">${escapeHtml(subLabel)}</div>
         </div>
       </div>
     </td>
@@ -729,13 +789,16 @@ function renderCompletedRow(dl) {
     else statusHtml = `<span class="badge-tag badge-queued">${escapeHtml(dl.status || 'Incomplete')}</span>`;
   }
 
+  const errReason = (!isCompleted && dl.status === 'failed' && dl.error_message) ? dl.error_message : '';
+  const subLabel = errReason ? `${category} • ${errReason}` : category;
+
   tr.innerHTML = `
     <td>
       <div class="file-cell">
         <div class="file-icon">${getCategoryIconSvg(category, isTorrent)}</div>
         <div class="file-title-stack">
           <div class="file-meta-name" title="${escapeHtml(dl.filename)}">${escapeHtml(dl.filename)}</div>
-          <div class="file-meta-sub">${escapeHtml(category)}</div>
+          <div class="file-meta-sub${errReason ? ' is-error' : ''}" title="${escapeHtml(errReason || category)}">${escapeHtml(subLabel)}</div>
         </div>
       </div>
     </td>
@@ -743,13 +806,18 @@ function renderCompletedRow(dl) {
     <td>
       ${statusHtml}
     </td>
-    <td class="mono-cell" style="color: var(--text-muted);">—</td>
+    <td class="mono-cell" style="color: var(--text-muted);">${dl.status === 'failed' ? 'Error' : '—'}</td>
     <td class="mono-cell" style="color: var(--text-muted);">—</td>
     <td style="text-align: right; white-space: nowrap;">
+      ${dl.status === 'failed' ? `
+        <button class="btn-action-icon btn-resume" onclick="retryLedgerById(${dl.id})" title="Retry download">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+          <span>Retry</span>
+        </button>
+      ` : ''}
       ${!isCompleted && !isTorrent ? `
-        <button class="btn-action-icon btn-resume" onclick="openRefreshUrlModal(null, ${dl.id})" title="Refresh download address">
+        <button class="btn-action-icon btn-folder" onclick="openRefreshUrlModal(null, ${dl.id})" title="Refresh download address">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
-          <span>Refresh</span>
         </button>
       ` : ''}
       ${isTsFile && isCompleted ? `
@@ -763,11 +831,15 @@ function renderCompletedRow(dl) {
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
           <span>Open</span>
         </button>
-      ` : ''}
-      <button class="btn-action-icon btn-folder" onclick="revealFolderById(${dl.id}, this)" title="Show in folder">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-        <span>Folder</span>
-      </button>
+        <button class="btn-action-icon btn-folder" onclick="revealFolderById(${dl.id}, this)" title="Show in folder">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+          <span>Folder</span>
+        </button>
+      ` : `
+        <button class="btn-action-icon btn-cancel" onclick="deleteLedgerById(${dl.id})" title="Remove from list">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      `}
     </td>
   `;
 
@@ -854,6 +926,60 @@ window.cancelTask = async (taskId) => {
   } catch (err) {
     console.error('Cancel failed:', err);
   }
+};
+
+window.retryLedgerById = async (ledgerId) => {
+  try {
+    await fetch(`${API_BASE}/api/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ledgerId })
+    });
+    await pollActiveTelemetry();
+    await refreshLedger();
+  } catch (err) {
+    console.error('Retry failed:', err);
+  }
+};
+
+window.deleteLedgerById = async (id) => {
+  try {
+    await fetch(`${API_BASE}/api/downloads/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id })
+    });
+    await pollActiveTelemetry();
+    await refreshLedger();
+  } catch (err) {
+    console.error('Delete failed:', err);
+  }
+};
+
+window.retryAllFailed = async () => {
+  const { erroredActive, ledgerFailed } = getFailedItemsCombined();
+  for (const t of erroredActive) {
+    await fetch(`${API_BASE}/api/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: t.id })
+    }).catch(() => {});
+  }
+  for (const d of ledgerFailed) {
+    await fetch(`${API_BASE}/api/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ledgerId: d.id })
+    }).catch(() => {});
+  }
+  await pollActiveTelemetry();
+  await refreshLedger();
+};
+
+window.clearAllFailed = async () => {
+  await fetch(`${API_BASE}/api/downloads/clear-failed`, { method: 'POST' }).catch(() => {});
+  await pollActiveTelemetry();
+  await refreshLedger();
 };
 
 window.toggleActivePause = () => {
@@ -1373,13 +1499,21 @@ function showRowContextMenu(e, item) {
     const isCompleted = dl.status === 'completed';
     if (isCompleted) {
       addEntry('Open File', () => openFileById(dl.id, null));
-    } else if (dl.info_hash == null) {
-      addEntry('Refresh Download Address', () => openRefreshUrlModal(null, dl.id));
+    } else {
+      if (dl.status === 'failed') {
+        addEntry('Retry Download', () => retryLedgerById(dl.id));
+      }
+      if (dl.info_hash == null) {
+        addEntry('Refresh Download Address', () => openRefreshUrlModal(null, dl.id));
+      }
     }
     addEntry('Show in Folder', () => revealFolderById(dl.id, null));
     if (dl.url) {
       addSep();
       addEntry('Copy Download URL', () => navigator.clipboard?.writeText(dl.url).catch(() => {}));
+    }
+    if (!isCompleted) {
+      addEntry('Remove from Failed List', () => deleteLedgerById(dl.id), { danger: true });
     }
   }
 
