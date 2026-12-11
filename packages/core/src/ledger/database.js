@@ -20,6 +20,9 @@ export class DownloadLedger {
     }
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;');
+    } catch {}
     this.initSchema();
   }
 

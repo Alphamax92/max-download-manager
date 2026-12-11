@@ -2,6 +2,7 @@ import EventEmitter from 'node:events';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { FolderCategorizer } from './folder-categorizer.js';
 import { MediaConverter } from './media-converter.js';
@@ -35,6 +36,7 @@ export class StreamExtractorTask extends EventEmitter {
     this._completed = false;
     this._runGen = 0;
     this.childProcess = null;
+    this._hlsController = null;
     this._lastSnapshot = {
       progressPercent: 0,
       totalDownloaded: 0,
@@ -107,15 +109,15 @@ export class StreamExtractorTask extends EventEmitter {
       this.filename = path.basename(targetFile);
 
       const isDirectHls = /\.m3u8(\?.*)?$/i.test(this.url || '') && !isAudio;
-      if (isDirectHls && fs.existsSync(this.ffmpegBin)) {
+      if (isDirectHls) {
         try {
-          const res = await this._downloadWithFfmpeg(targetFile, myGen);
+          const res = await this._downloadHlsParallel(targetFile, myGen);
           return resolve(res);
-        } catch (ffFastErr) {
+        } catch (hlsFastErr) {
           if (myGen !== this._runGen || this.isPaused || this.isAborted) {
             return resolve({ status: this.isAborted ? 'ABORTED' : 'PAUSED' });
           }
-          console.warn('[MDM] Direct FFmpeg HLS fast path fell back to yt-dlp:', ffFastErr.message);
+          console.warn('[MDM] Native parallel HLS fell back to yt-dlp:', hlsFastErr.message);
         }
       }
 
@@ -180,8 +182,10 @@ export class StreamExtractorTask extends EventEmitter {
         '--no-colors',
         '--no-playlist',
         '--ffmpeg-location', binDir,
-        '-N', '8',
-        '--concurrent-fragments', '8',
+        '-N', '16',
+        '--concurrent-fragments', '16',
+        '--http-chunk-size', '10M',
+        '--buffer-size', '16K',
         '--hls-use-mpegts',
         '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         '--add-header', 'Accept:*/*',
@@ -270,6 +274,182 @@ export class StreamExtractorTask extends EventEmitter {
 
       child.on('error', reject);
     });
+  }
+
+  async _downloadHlsParallel(targetFile, gen = this._runGen) {
+    if (gen !== this._runGen || this.isPaused || this.isAborted) {
+      return { status: this.isAborted ? 'ABORTED' : 'PAUSED' };
+    }
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': '*/*'
+    };
+    if (this.referrer) headers['Referer'] = this.referrer;
+
+    const controller = new AbortController();
+    this._hlsController = controller;
+    const combineSignal = (timeoutMs) => AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+
+    try {
+      let playlistUrl = this.url;
+      let plRes = await fetch(playlistUrl, { headers, redirect: 'follow', signal: combineSignal(10000) });
+      if (!plRes.ok) throw new Error(`HTTP ${plRes.status} loading HLS playlist`);
+      playlistUrl = plRes.url || playlistUrl;
+      let plText = await plRes.text();
+
+      // If master playlist, select best matching variant by requested resolution (or highest bandwidth)
+      if (plText.includes('#EXT-X-STREAM-INF')) {
+        const lines = plText.split(/\r?\n/);
+        const variants = [];
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].startsWith('#EXT-X-STREAM-INF:')) {
+            const next = (lines[i + 1] || '').trim();
+            if (next && !next.startsWith('#')) {
+              const resMatch = lines[i].match(/RESOLUTION=\d+x(\d+)/i);
+              const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+              variants.push({
+                url: new URL(next, playlistUrl).href,
+                height: resMatch ? parseInt(resMatch[1], 10) : 0,
+                bw: bwMatch ? parseInt(bwMatch[1], 10) : 0
+              });
+            }
+          }
+        }
+        if (variants.length === 0) throw new Error('Empty master playlist');
+        const reqRes = (this.format || '').match(/(\d+)p?/);
+        let chosen = null;
+        if (reqRes) {
+          const targetH = parseInt(reqRes[1], 10);
+          chosen = variants.filter(v => v.height > 0 && v.height <= targetH).sort((a, b) => b.height - a.height || b.bw - a.bw)[0];
+        }
+        if (!chosen) chosen = variants.sort((a, b) => b.height - a.height || b.bw - a.bw)[0];
+        playlistUrl = chosen.url;
+        plRes = await fetch(playlistUrl, { headers, redirect: 'follow', signal: combineSignal(10000) });
+        if (!plRes.ok) throw new Error(`HTTP ${plRes.status} loading HLS variant`);
+        playlistUrl = plRes.url || playlistUrl;
+        plText = await plRes.text();
+      }
+
+      // Encrypted or fMP4 init-map streams delegate cleanly to yt-dlp / FFmpeg
+      if (plText.includes('#EXT-X-KEY') || plText.includes('#EXT-X-MAP')) {
+        throw new Error('Encrypted/fMP4 HLS requires yt-dlp');
+      }
+
+      const segUrls = [];
+      for (const rawLine of plText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        segUrls.push(new URL(line, playlistUrl).href);
+      }
+      if (segUrls.length === 0) throw new Error('No segments in HLS playlist');
+
+      this.emit('status', { state: 'DOWNLOADING', engine: 'hls-parallel' });
+      const tmpTsPath = targetFile.toLowerCase().endsWith('.ts')
+        ? targetFile
+        : `${targetFile}.part.ts`;
+      const fh = await fsp.open(tmpTsPath, 'w');
+
+      const concurrency = Math.min(12, segUrls.length);
+      const buffers = new Map();
+      let nextToFetch = 0;
+      let nextToWrite = 0;
+      let completedSegs = 0;
+      let totalDownloaded = 0;
+      const startedAt = Date.now();
+      let flushPromise = Promise.resolve();
+
+      const drainOrdered = () => {
+        flushPromise = flushPromise.then(async () => {
+          while (buffers.has(nextToWrite)) {
+            if (gen !== this._runGen || this.isPaused || this.isAborted) return;
+            const buf = buffers.get(nextToWrite);
+            buffers.delete(nextToWrite);
+            await fh.write(buf);
+            nextToWrite++;
+          }
+        });
+        return flushPromise;
+      };
+
+      const fetchSeg = async () => {
+        while (true) {
+          if (gen !== this._runGen || this.isPaused || this.isAborted) return;
+          const idx = nextToFetch++;
+          if (idx >= segUrls.length) return;
+
+          // Keep bounded memory ahead of sequential disk writer (max ~24 buffered segments)
+          while ((idx - nextToWrite) >= concurrency * 2) {
+            if (gen !== this._runGen || this.isPaused || this.isAborted) return;
+            await new Promise(res => setTimeout(res, 20));
+          }
+
+          let segBuf = null;
+          let lastErr = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const r = await fetch(segUrls[idx], { headers, redirect: 'follow', signal: combineSignal(20000) });
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              segBuf = Buffer.from(await r.arrayBuffer());
+              break;
+            } catch (e) {
+              lastErr = e;
+              if (gen !== this._runGen || this.isPaused || this.isAborted) return;
+              await new Promise(res => setTimeout(res, 250 * (attempt + 1)));
+            }
+          }
+          if (!segBuf) throw lastErr || new Error(`Segment ${idx} failed`);
+
+          buffers.set(idx, segBuf);
+          completedSegs++;
+          totalDownloaded += segBuf.length;
+
+          const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+          const totalSpeed = Math.round(totalDownloaded / elapsedSec);
+          const pct = Math.min(99.5, Math.round((completedSegs / segUrls.length) * 1000) / 10);
+          const estTotal = Math.round((totalDownloaded / Math.max(1, completedSegs)) * segUrls.length);
+          const etaSeconds = totalSpeed > 0 ? Math.max(0, Math.ceil((estTotal - totalDownloaded) / totalSpeed)) : 0;
+
+          this._lastSnapshot = {
+            progressPercent: pct,
+            totalDownloaded,
+            totalSize: estTotal,
+            totalSpeed,
+            etaSeconds,
+            activeConnections: concurrency,
+            isCompleted: false
+          };
+          this.emit('progress', this._lastSnapshot);
+          await drainOrdered();
+        }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: concurrency }, () => fetchSeg()));
+        await drainOrdered();
+      } finally {
+        try { await fh.close(); } catch {}
+      }
+
+      if (gen !== this._runGen || this.isPaused || this.isAborted) {
+        return { status: this.isAborted ? 'ABORTED' : 'PAUSED' };
+      }
+
+      const settings = this.ledger ? this.ledger.getSettings() : { autoRemuxTs: true };
+      if (!targetFile.toLowerCase().endsWith('.ts') && settings.autoRemuxTs !== false && fs.existsSync(this.ffmpegBin)) {
+        const res = await MediaConverter.remuxTsToMp4(tmpTsPath, targetFile, { deleteOriginal: true });
+        this.destinationPath = res.outputPath;
+        this.filename = res.filename;
+      } else if (tmpTsPath !== targetFile) {
+        fs.renameSync(tmpTsPath, targetFile);
+        this.destinationPath = targetFile;
+        this.filename = path.basename(targetFile);
+      }
+
+      await this._finalizeDownload();
+      return { status: 'COMPLETED', destinationPath: this.destinationPath };
+    } finally {
+      if (this._hlsController === controller) this._hlsController = null;
+    }
   }
 
   _downloadWithFfmpeg(destinationPath, gen = this._runGen) {
@@ -583,6 +763,10 @@ export class StreamExtractorTask extends EventEmitter {
     const proc = this.childProcess;
     this.childProcess = null;
     this._killChildProcessTree(proc);
+    if (this._hlsController) {
+      try { this._hlsController.abort(); } catch {}
+      this._hlsController = null;
+    }
     this.emit('status', { state: 'PAUSED' });
   }
 
@@ -624,6 +808,10 @@ export class StreamExtractorTask extends EventEmitter {
     const proc = this.childProcess;
     this.childProcess = null;
     this._killChildProcessTree(proc);
+    if (this._hlsController) {
+      try { this._hlsController.abort(); } catch {}
+      this._hlsController = null;
+    }
     this.emit('status', { state: 'ABORTED' });
   }
 

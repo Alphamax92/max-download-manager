@@ -8,8 +8,9 @@ import { DynamicSupervisor } from './dynamic-supervisor.js';
 import { FileTracker } from '../ledger/file-tracker.js';
 import { MediaConverter } from './media-converter.js';
 
-const sharedHttpAgent = new http.Agent({ keepAlive: false, maxSockets: 64 });
-const sharedHttpsAgent = new https.Agent({ keepAlive: false, maxSockets: 64, maxCachedSessions: 64 });
+const sharedHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128 });
+const sharedHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 64, maxCachedSessions: 128 });
+const WRITE_COALESCE_BYTES = 262144; // 256 KB per disk write flush (reduces NTFS/libuv syscall overhead ~16x)
 
 export class DownloadTask extends EventEmitter {
   /**
@@ -490,8 +491,9 @@ export class DownloadTask extends EventEmitter {
 
       emptyRetries = 0;
 
+      let useFreshSocket = false;
       try {
-        await this.downloadSegment(workerId, segment, gen);
+        await this.downloadSegment(workerId, segment, gen, useFreshSocket);
         consecutiveErrors = 0;
       } catch (err) {
         segment.isActive = false;
@@ -499,6 +501,18 @@ export class DownloadTask extends EventEmitter {
         if (gen !== this._runGen || this.isAborted || this.isPaused) break;
 
         consecutiveErrors++;
+        const isTransientReset = consecutiveErrors === 1 && /hang up|ECONNRESET|EPIPE|ERR_STREAM_PREMATURE_CLOSE/i.test(err.message || '');
+        if (isTransientReset) {
+          try {
+            await this.downloadSegment(workerId, segment, gen, true);
+            consecutiveErrors = 0;
+            continue;
+          } catch (retryErr) {
+            err = retryErr;
+            if (gen !== this._runGen || this.isAborted || this.isPaused) break;
+          }
+        }
+
         const isPermanentHttp = /HTTP (401|403|404|410|416)\b/.test(err.message || '');
         const maxRetries = isPermanentHttp ? 2 : 12;
 
@@ -513,16 +527,16 @@ export class DownloadTask extends EventEmitter {
           break;
         }
 
-        const backoffMs = Math.min(10000, 750 * Math.pow(1.6, consecutiveErrors - 1));
+        const backoffMs = Math.min(10000, 400 * Math.pow(1.6, consecutiveErrors - 1));
         await new Promise(r => setTimeout(r, backoffMs));
       }
     }
   }
 
   /**
-   * Opens a raw HTTP/HTTPS response stream on a fresh non-pooled socket (avoids undici keep-alive 'terminated' drops)
+   * Opens a raw HTTP/HTTPS response stream using pooled keep-alive + cached TLS sessions
    */
-  _openRawStream(targetUrl, headers, controller, redirectsLeft = 5) {
+  _openRawStream(targetUrl, headers, controller, redirectsLeft = 5, forceFreshSocket = false) {
     return new Promise((resolve, reject) => {
       if (controller.signal.aborted) {
         return reject(new Error('Aborted'));
@@ -536,17 +550,19 @@ export class DownloadTask extends EventEmitter {
       }
 
       const transport = parsed.protocol === 'https:' ? https : http;
-      const agent = parsed.protocol === 'https:' ? sharedHttpsAgent : sharedHttpAgent;
+      const agent = forceFreshSocket ? false : (parsed.protocol === 'https:' ? sharedHttpsAgent : sharedHttpAgent);
       let activeRes = null;
       const req = transport.get(parsed, {
         agent,
-        headers: { ...headers, Connection: 'close' }
+        autoSelectFamilyAttemptTimeout: 100,
+        highWaterMark: 262144,
+        headers: { ...headers, Connection: forceFreshSocket ? 'close' : 'keep-alive' }
       }, (res) => {
         activeRes = res;
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).href;
-          return this._openRawStream(nextUrl, headers, controller, redirectsLeft - 1).then(resolve, reject);
+          return this._openRawStream(nextUrl, headers, controller, redirectsLeft - 1, forceFreshSocket).then(resolve, reject);
         }
         resolve({ req, res });
       });
@@ -573,7 +589,7 @@ export class DownloadTask extends EventEmitter {
   /**
    * Executes Range request on a dedicated socket with per-chunk 35s idle watchdog
    */
-  async downloadSegment(workerId, segment, gen = this._runGen) {
+  async downloadSegment(workerId, segment, gen = this._runGen, forceFreshSocket = false) {
     if (gen !== this._runGen || this.isPaused || this.isAborted) {
       segment.isActive = false;
       segment.speed = 0;
@@ -601,8 +617,25 @@ export class DownloadTask extends EventEmitter {
     this.activeControllers.add(controller);
 
     let streamRef = null;
+    const bufferedChunks = [];
+    let bufferedBytes = 0;
+
+    const flushWriteBuffer = async () => {
+      if (bufferedBytes <= 0 || !this.sparseWriter?.isOpen) return;
+      const outBuf = bufferedChunks.length === 1 ? bufferedChunks[0] : Buffer.concat(bufferedChunks, bufferedBytes);
+      bufferedChunks.length = 0;
+      bufferedBytes = 0;
+
+      const writePos = segment.currentOffset;
+      await this.sparseWriter.writeChunk(outBuf, writePos);
+      this.supervisor.recordProgress(segment.id, outBuf.length);
+      if (segment.startOffset === 0) {
+        this.hasher.update(outBuf);
+      }
+    };
+
     try {
-      const { req, res } = await this._openRawStream(this.url, reqHeaders, controller);
+      const { req, res } = await this._openRawStream(this.url, reqHeaders, controller, 5, forceFreshSocket);
       streamRef = { req, res, controller };
       this._activeStreams.add(streamRef);
 
@@ -669,11 +702,12 @@ export class DownloadTask extends EventEmitter {
 
         if (!value || value.length === 0) continue;
 
-        const writePos = segment.currentOffset;
-        let chunk = value;
+        let chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
         if (segment.endOffset > 0) {
-          const maxWritable = (segment.endOffset + 1) - writePos;
+          const plannedPos = segment.currentOffset + bufferedBytes;
+          const maxWritable = (segment.endOffset + 1) - plannedPos;
           if (maxWritable <= 0) {
+            await flushWriteBuffer();
             try { res.destroy(); } catch {}
             try { req.destroy(); } catch {}
             if (gen === this._runGen && !this.isPaused && !this.isAborted) {
@@ -686,7 +720,7 @@ export class DownloadTask extends EventEmitter {
           }
         }
 
-        if (this.limiter) {
+        if (this.limiter && this.limiter.bytesPerSec > 0) {
           await this.limiter.acquire(chunk.length, controller.signal);
           if (gen !== this._runGen || this.isAborted || this.isPaused || !this.sparseWriter?.isOpen) {
             try { res.destroy(); } catch {}
@@ -695,23 +729,17 @@ export class DownloadTask extends EventEmitter {
           }
         }
 
-        if (gen !== this._runGen || this.isAborted || this.isPaused || !this.sparseWriter?.isOpen) {
-          try { res.destroy(); } catch {}
-          try { req.destroy(); } catch {}
-          break;
-        }
+        bufferedChunks.push(chunk);
+        bufferedBytes += chunk.length;
 
-        await this.sparseWriter.writeChunk(chunk, writePos);
-        if (gen !== this._runGen || this.isAborted || this.isPaused) {
-          try { res.destroy(); } catch {}
-          try { req.destroy(); } catch {}
-          break;
-        }
-
-        this.supervisor.recordProgress(segment.id, chunk.length);
-
-        if (segment.startOffset === 0) {
-          this.hasher.update(chunk);
+        const reachedEnd = segment.endOffset > 0 && (segment.currentOffset + bufferedBytes) > segment.endOffset;
+        if (bufferedBytes >= WRITE_COALESCE_BYTES || reachedEnd) {
+          await flushWriteBuffer();
+          if (gen !== this._runGen || this.isAborted || this.isPaused) {
+            try { res.destroy(); } catch {}
+            try { req.destroy(); } catch {}
+            break;
+          }
         }
 
         if (segment.endOffset > 0 && segment.currentOffset > segment.endOffset) {
@@ -722,6 +750,10 @@ export class DownloadTask extends EventEmitter {
         }
       }
 
+      if (bufferedBytes > 0 && gen === this._runGen && !this.isAborted && this.sparseWriter?.isOpen) {
+        await flushWriteBuffer();
+      }
+
       if (gen === this._runGen && !this.isAborted && !this.isPaused) {
         if (segment.endOffset > 0 && segment.currentOffset + 2048 < segment.endOffset) {
           throw new Error('Premature stream end before segment completion');
@@ -729,6 +761,11 @@ export class DownloadTask extends EventEmitter {
         this.supervisor.completeSegment(segment.id);
       }
     } finally {
+      try {
+        if (bufferedBytes > 0 && !this.isAborted && this.sparseWriter?.isOpen) {
+          await flushWriteBuffer();
+        }
+      } catch {}
       this.activeControllers.delete(controller);
       if (streamRef) {
         this._activeStreams.delete(streamRef);
