@@ -9,6 +9,7 @@ import { SparseFileWriter } from './sparse-writer.js';
 import { DynamicSupervisor } from './dynamic-supervisor.js';
 import { FileTracker } from '../ledger/file-tracker.js';
 import { MediaConverter } from './media-converter.js';
+import { FolderCategorizer } from './folder-categorizer.js';
 
 const DNS_CACHE_TTL_MS = 60000;
 const dnsCache = new Map();
@@ -110,9 +111,28 @@ export class DownloadTask extends EventEmitter {
    */
   static restoreFromRecord(record, { ledger, preflight, limiter = null }) {
     const headers = record.referrer ? { Referer: record.referrer } : {};
+    let resolvedDest = record.file_path;
+    let resolvedName = record.filename;
+    if (resolvedDest && !fs.existsSync(resolvedDest)) {
+      const clamped = FolderCategorizer.clampFilePath(resolvedDest);
+      if (clamped !== resolvedDest) {
+        resolvedDest = FolderCategorizer.ensureUniquePath(clamped);
+        resolvedName = path.basename(resolvedDest);
+        if (ledger && record.id) {
+          try {
+            ledger.updateConvertedFile(record.id, {
+              filename: resolvedName,
+              filePath: resolvedDest,
+              fileSize: record.file_size || 0
+            });
+          } catch {}
+        }
+      }
+    }
+
     const task = new DownloadTask({
       url: record.url,
-      destinationPath: record.file_path,
+      destinationPath: resolvedDest,
       ledger,
       preflight,
       maxConnections: record.max_connections || 8,
@@ -123,7 +143,7 @@ export class DownloadTask extends EventEmitter {
     });
 
     task.ledgerId = record.id;
-    task.filename = record.filename;
+    task.filename = resolvedName;
     task.totalSize = record.file_size || 0;
     task.isQueued = record.status === 'queued';
     task.isPaused = true;

@@ -1262,6 +1262,22 @@ export class RpcServer {
           const body = await this.readJsonBody(req);
           if (body.taskId && this.activeTasks.has(body.taskId)) {
             const t = this.activeTasks.get(body.taskId);
+            if (!t.supervisor && t.destinationPath && !fs.existsSync(t.destinationPath)) {
+              const clamped = FolderCategorizer.clampFilePath(t.destinationPath);
+              if (clamped !== t.destinationPath) {
+                t.destinationPath = FolderCategorizer.ensureUniquePath(clamped);
+                t.filename = path.basename(t.destinationPath);
+                if (this.ledger && t.ledgerId) {
+                  try {
+                    this.ledger.updateConvertedFile(t.ledgerId, {
+                      filename: t.filename,
+                      filePath: t.destinationPath,
+                      fileSize: t.totalSize || 0
+                    });
+                  } catch {}
+                }
+              }
+            }
             if (t._lastSnapshot) {
               t._lastSnapshot.isError = false;
               t._lastSnapshot.errorMessage = '';

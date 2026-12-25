@@ -59,6 +59,37 @@ export class FolderCategorizer {
   }
 
   /**
+   * Sanitizes and clamps filename length so Windows/NTFS (255-char component cap / 260 MAX_PATH)
+   * never throws ENOENT on long video titles, while preserving file extensions and trailing tags.
+   */
+  static clampFilePath(targetPath, maxFilenameChars = 180, maxFullPathChars = 240) {
+    const dir = path.dirname(targetPath);
+    const rawBase = path.basename(targetPath);
+    const ext = path.extname(rawBase);
+    let stem = path.basename(rawBase, ext)
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .replace(/[\s.]+$/g, '')
+      .trim() || 'download';
+
+    const dirWithSepLen = dir.length + 1;
+    const byFullPath = Math.max(24, maxFullPathChars - dirWithSepLen - ext.length - 6);
+    const byComponent = Math.max(24, maxFilenameChars - ext.length - 6);
+    const maxStemLen = Math.min(byFullPath, byComponent);
+
+    if (stem.length > maxStemLen) {
+      const tagMatch = stem.match(/(\s*\([^()]{1,16}\))$/);
+      if (tagMatch && maxStemLen > tagMatch[1].length + 12) {
+        const prefixLen = maxStemLen - tagMatch[1].length;
+        stem = (stem.slice(0, prefixLen).replace(/[\s._-]+$/g, '').trim() || 'download') + tagMatch[1];
+      } else {
+        stem = stem.slice(0, maxStemLen).replace(/[\s._-]+$/g, '').trim() || 'download';
+      }
+    }
+
+    return path.join(dir, `${stem}${ext}`);
+  }
+
+  /**
    * Generates the organized destination path inside MDM directory (categorized or custom category dir)
    * Automatically auto-numbers filename (1).ext if file already exists.
    */
@@ -69,6 +100,9 @@ export class FolderCategorizer {
       fs.mkdirSync(catDir, { recursive: true });
     }
 
+    if (isTorrent) {
+      return this.clampFilePath(path.join(catDir, filename));
+    }
     return this.ensureUniquePath(path.join(catDir, filename));
   }
 
@@ -77,7 +111,7 @@ export class FolderCategorizer {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    let candidate = targetPath;
+    let candidate = this.clampFilePath(targetPath);
     if (fs.existsSync(candidate)) {
       const ext = path.extname(candidate);
       const nameWithoutExt = path.basename(candidate, ext);
