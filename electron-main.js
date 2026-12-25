@@ -79,8 +79,24 @@ if (!gotTheLock) {
       }
       mainWindow.show();
       mainWindow.focus();
-      mainWindow.flashFrame(true);
+      mainWindow.flashFrame(false);
     }
+  }
+
+  function showWithoutFlashing() {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow({ show: false });
+      mainWindow.once('ready-to-show', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.showInactive();
+        mainWindow.flashFrame(false);
+      });
+      return;
+    }
+    if (!mainWindow.isMinimized() && !mainWindow.isVisible()) {
+      mainWindow.showInactive();
+    }
+    mainWindow.flashFrame(false);
   }
 
   // 1. Boot Core MDM Daemon
@@ -94,8 +110,12 @@ if (!gotTheLock) {
         ledger,
         preflight,
         port: 8765,
-        onDownloadIntercepted: () => {
-          showAndFocusWindow();
+        onDownloadIntercepted: (task) => {
+          if (task) {
+            showWithoutFlashing();
+          } else {
+            showAndFocusWindow();
+          }
         },
         onDownloadPrompt: (promptObj) => {
           openPromptDialog(promptObj);
@@ -239,6 +259,14 @@ if (!gotTheLock) {
       mainWindow.loadFile(path.join(__dirname, 'packages', 'ui', 'index.html'));
     });
 
+    mainWindow.on('show', () => {
+      try { mainWindow?.flashFrame(false); } catch {}
+    });
+
+    mainWindow.on('focus', () => {
+      try { mainWindow?.flashFrame(false); } catch {}
+    });
+
     mainWindow.on('close', (event) => {
       if (!isQuitting) {
         event.preventDefault();
@@ -260,6 +288,7 @@ if (!gotTheLock) {
       resizable: false,
       minimizable: true,
       maximizable: false,
+      skipTaskbar: true,
       alwaysOnTop: true,
       center: true,
       backgroundColor: isLight ? '#F4F5F8' : '#101116',
@@ -311,6 +340,7 @@ if (!gotTheLock) {
       if (!dialogWin || dialogWin.isDestroyed()) return;
       dialogWin.show();
       dialogWin.focus();
+      try { dialogWin.flashFrame(false); } catch {}
     };
 
     if (reused) {
