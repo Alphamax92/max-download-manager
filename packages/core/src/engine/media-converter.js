@@ -10,11 +10,11 @@ const __dirname = path.dirname(__filename);
 export class MediaConverter {
   static findFfmpeg() {
     const candidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'ffmpeg.exe') : '',
       path.resolve(__dirname, '../../bin/ffmpeg.exe'),
       path.resolve(__dirname, '../bin/ffmpeg.exe'),
-      path.resolve(__dirname, 'bin/ffmpeg.exe'),
-      'C:\\Users\\maxvi\\.gemini\\antigravity\\scratch\\mdm\\packages\\core\\bin\\ffmpeg.exe'
-    ];
+      path.resolve(__dirname, 'bin/ffmpeg.exe')
+    ].filter(Boolean);
     return candidates.find(p => fs.existsSync(p)) || candidates[0];
   }
 

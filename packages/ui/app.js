@@ -1184,9 +1184,71 @@ function populateSettingsForm(s) {
   if (settingInputs.startMinimizedAtStartup) settingInputs.startMinimizedAtStartup.checked = s.startMinimizedAtStartup !== false;
 }
 
+const settingAppVersion = document.getElementById('settingAppVersion');
+const settingUpdateStatus = document.getElementById('settingUpdateStatus');
+const checkUpdateBtn = document.getElementById('checkUpdateBtn');
+const installUpdateBtn = document.getElementById('installUpdateBtn');
+
+function renderAppUpdateState(u) {
+  if (!u) return;
+  if (settingAppVersion && u.version) settingAppVersion.textContent = `v${u.version}`;
+  if (settingUpdateStatus) {
+    if (!u.isPackaged) {
+      settingUpdateStatus.textContent = 'Running from source — install the .exe build to enable OTA updates';
+    } else if (u.status === 'checking') {
+      settingUpdateStatus.textContent = 'Checking GitHub releases for updates...';
+    } else if (u.status === 'downloading') {
+      const pct = Number.isFinite(u.progressPercent) ? Math.round(u.progressPercent) : 0;
+      settingUpdateStatus.textContent = `Downloading v${u.latestVersion || ''} in background (${pct}%)...`;
+    } else if (u.status === 'downloaded') {
+      settingUpdateStatus.textContent = `v${u.latestVersion || ''} downloaded and ready — will auto-install on next restart`;
+    } else if (u.status === 'up-to-date') {
+      settingUpdateStatus.textContent = 'You are on the latest version (silent OTA enabled)';
+    } else if (u.status === 'error') {
+      settingUpdateStatus.textContent = `Update check error: ${u.error || 'network failure'}`;
+    } else {
+      settingUpdateStatus.textContent = 'Silent background updates auto-install when you restart MDM';
+    }
+  }
+  if (installUpdateBtn) {
+    installUpdateBtn.style.display = u.status === 'downloaded' ? 'inline-flex' : 'none';
+  }
+  if (checkUpdateBtn) {
+    checkUpdateBtn.disabled = u.status === 'checking' || u.status === 'downloading';
+  }
+}
+
+async function refreshAppUpdateState() {
+  try {
+    const res = await fetch(`${API_BASE}/api/app-update`);
+    if (res.ok) renderAppUpdateState(await res.json());
+  } catch {}
+}
+
+if (checkUpdateBtn) {
+  checkUpdateBtn.addEventListener('click', async () => {
+    checkUpdateBtn.disabled = true;
+    if (settingUpdateStatus) settingUpdateStatus.textContent = 'Checking GitHub releases...';
+    try {
+      const res = await fetch(`${API_BASE}/api/app-update/check`, { method: 'POST' });
+      if (res.ok) renderAppUpdateState(await res.json());
+    } catch {}
+  });
+}
+
+if (installUpdateBtn) {
+  installUpdateBtn.addEventListener('click', async () => {
+    installUpdateBtn.disabled = true;
+    try {
+      await fetch(`${API_BASE}/api/app-update/install`, { method: 'POST' });
+    } catch {}
+  });
+}
+
 async function openSettingsModal() {
   if (!settingsOverlay) return;
   if (settingsSaveStatus) settingsSaveStatus.textContent = '';
+  refreshAppUpdateState();
   try {
     const res = await fetch(`${API_BASE}/api/settings`);
     if (res.ok) {

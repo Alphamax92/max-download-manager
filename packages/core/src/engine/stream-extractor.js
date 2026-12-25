@@ -50,19 +50,19 @@ export class StreamExtractorTask extends EventEmitter {
     };
 
     const possiblePaths = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'yt-dlp.exe') : '',
       path.resolve(__dirname, '../../bin/yt-dlp.exe'),
       path.resolve(__dirname, '../bin/yt-dlp.exe'),
-      path.resolve(__dirname, 'bin/yt-dlp.exe'),
-      'C:\\Users\\maxvi\\.gemini\\antigravity\\scratch\\mdm\\packages\\core\\bin\\yt-dlp.exe'
-    ];
+      path.resolve(__dirname, 'bin/yt-dlp.exe')
+    ].filter(Boolean);
     this.ytDlpBin = possiblePaths.find(p => fs.existsSync(p)) || possiblePaths[0];
 
     const possibleFfmpeg = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'ffmpeg.exe') : '',
       path.resolve(__dirname, '../../bin/ffmpeg.exe'),
       path.resolve(__dirname, '../bin/ffmpeg.exe'),
-      path.resolve(__dirname, 'bin/ffmpeg.exe'),
-      'C:\\Users\\maxvi\\.gemini\\antigravity\\scratch\\mdm\\packages\\core\\bin\\ffmpeg.exe'
-    ];
+      path.resolve(__dirname, 'bin/ffmpeg.exe')
+    ].filter(Boolean);
     this.ffmpegBin = possibleFfmpeg.find(p => fs.existsSync(p)) || possibleFfmpeg[0];
     this.stderrOutput = '';
   }
@@ -826,11 +826,11 @@ export class StreamExtractorTask extends EventEmitter {
    */
   static async getAvailableFormats(url) {
     const possiblePaths = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'yt-dlp.exe') : '',
       path.resolve(__dirname, '../../bin/yt-dlp.exe'),
       path.resolve(__dirname, '../bin/yt-dlp.exe'),
-      path.resolve(__dirname, 'bin/yt-dlp.exe'),
-      'C:\\Users\\maxvi\\.gemini\\antigravity\\scratch\\mdm\\packages\\core\\bin\\yt-dlp.exe'
-    ];
+      path.resolve(__dirname, 'bin/yt-dlp.exe')
+    ].filter(Boolean);
     const bin = possiblePaths.find(p => fs.existsSync(p));
     if (!bin) return null;
 

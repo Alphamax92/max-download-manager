@@ -11,6 +11,9 @@
   "scripts": {
     "start": "node packages/core/src/index.js",
     "app": "electron .",
+    "pack:win": "electron-builder --win --dir",
+    "dist": "electron-builder --win --x64 --publish never",
+    "release": "powershell -ExecutionPolicy Bypass -File ./scripts/publish-release.ps1",
     "install:app": "powershell -ExecutionPolicy Bypass -File ./install-shortcuts.ps1"
   },
   "keywords": [
@@ -24,6 +27,82 @@
   "author": "MDM Team",
   "license": "MIT",
   "devDependencies": {
-    "electron": "^40.8.0"
+    "electron": "^40.8.0",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "webtorrent": "^3.0.21"
+  },
+  "build": {
+    "appId": "com.alphamax92.mdm",
+    "productName": "MDM",
+    "executableName": "MDM",
+    "copyright": "Copyright (c) 2026 MDM",
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "assets/**",
+      "**/node-datachannel/**",
+      "**/*.node"
+    ],
+    "files": [
+      "electron-main.js",
+      "package.json",
+      "assets/**/*",
+      "packages/core/package.json",
+      "packages/core/src/**/*",
+      "packages/ui/**/*",
+      "!packages/core/bin/**",
+      "!**/*.log",
+      "!**/*.db*"
+    ],
+    "extraResources": [
+      {
+        "from": "packages/core/bin",
+        "to": "bin",
+        "filter": [
+          "*.exe"
+        ]
+      },
+      {
+        "from": "packages/extension",
+        "to": "extension"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "artifactName": "MDM-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MDM",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "uninstallDisplayName": "MDM - Modern Download Manager"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Alphamax92",
+        "repo": "mdm-releases",
+        "releaseType": "release"
+      }
+    ]
   }
 }

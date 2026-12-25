@@ -470,7 +470,7 @@
         </div>
 
         <!-- Desktop Behavior Section -->
-        <div class="settings-section" style="border-bottom: none; padding-bottom: 0;">
+        <div class="settings-section">
           <div class="settings-section-label">Behavior</div>
           <label class="setting-row-toggle">
             <div>
@@ -507,6 +507,21 @@
             </div>
             <input type="checkbox" id="settingStartMinimizedAtStartup" class="setting-checkbox" />
           </label>
+        </div>
+
+        <!-- App Updates (OTA) Section -->
+        <div class="settings-section" style="border-bottom: none; padding-bottom: 0;">
+          <div class="settings-section-label">App Updates (OTA)</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Version <span id="settingAppVersion" class="font-mono">v1.0.0</span></div>
+              <div id="settingUpdateStatus" class="setting-desc">Silent background updates auto-install when you restart MDM</div>
+            </div>
+            <div style="display: flex; gap: 8px; flex-shrink: 0;">
+              <button id="checkUpdateBtn" type="button" class="btn-secondary">Check now</button>
+              <button id="installUpdateBtn" type="button" class="btn-primary" style="display: none;">Restart &amp; Update</button>
+            </div>
+          </div>
         </div>
       </div>
 

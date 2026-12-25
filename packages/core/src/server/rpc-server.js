@@ -22,7 +22,7 @@ export class RpcServer {
    * @param {number} [options.port=8765]
    * @param {Function} [options.onDownloadIntercepted]
    */
-  constructor({ ledger, preflight, port = 8765, onDownloadIntercepted = null, onDownloadPrompt = null, onAction = null, onSettingsChanged = null }) {
+  constructor({ ledger, preflight, port = 8765, onDownloadIntercepted = null, onDownloadPrompt = null, onAction = null, onSettingsChanged = null, getAppUpdateState = null, onAppUpdateAction = null }) {
     this.ledger = ledger;
     this.preflight = preflight;
     this.port = port;
@@ -30,6 +30,8 @@ export class RpcServer {
     this.onDownloadPrompt = onDownloadPrompt;
     this.onAction = onAction;
     this.onSettingsChanged = onSettingsChanged;
+    this.getAppUpdateState = getAppUpdateState;
+    this.onAppUpdateAction = onAppUpdateAction;
     this.activeTasks = new Map();
     this.pendingPrompts = new Map();
     this.pendingRefresh = null;
@@ -1560,6 +1562,30 @@ export class RpcServer {
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ ok: true }));
+        }
+
+        if (pathname === '/api/app-update' && req.method === 'GET') {
+          const state = this.getAppUpdateState
+            ? this.getAppUpdateState()
+            : { version: '1.0.0', status: 'dev', isPackaged: false, progressPercent: 0, latestVersion: null, error: null };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(state));
+        }
+
+        if (pathname === '/api/app-update/check' && req.method === 'POST') {
+          const state = this.onAppUpdateAction
+            ? await this.onAppUpdateAction('check')
+            : { version: '1.0.0', status: 'dev', isPackaged: false };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(state || {}));
+        }
+
+        if (pathname === '/api/app-update/install' && req.method === 'POST') {
+          const state = this.onAppUpdateAction
+            ? await this.onAppUpdateAction('install')
+            : { ok: false };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify(state || { ok: true }));
         }
 
         // Static files for Desktop Dashboard UI

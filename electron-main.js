@@ -1,5 +1,7 @@
 import electron from 'electron';
 const { app, BrowserWindow, Tray, Menu, shell, dialog } = electron;
+import electronUpdaterPkg from 'electron-updater';
+const { autoUpdater } = electronUpdaterPkg;
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
@@ -11,6 +13,15 @@ import { RpcServer } from './packages/core/src/server/rpc-server.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function getAssetPath(filename) {
+  const candidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'app.asar.unpacked', 'assets', filename) : '',
+    process.resourcesPath ? path.join(process.resourcesPath, 'assets', filename) : '',
+    path.join(__dirname, 'assets', filename)
+  ].filter(Boolean);
+  return candidates.find(p => fs.existsSync(p)) || path.join(__dirname, 'assets', filename);
+}
 
 const debugLogPath = path.join(os.homedir(), 'mdm-debug.log');
 function debugLog(...args) {
@@ -48,6 +59,99 @@ if (!gotTheLock) {
   let serverInstance = null;
   let rpcServerObj = null;
   let appLedger = null;
+  let updateTimer = null;
+
+  const appUpdateState = {
+    version: app.getVersion(),
+    status: app.isPackaged ? 'idle' : 'dev',
+    isPackaged: app.isPackaged,
+    latestVersion: null,
+    progressPercent: 0,
+    error: null
+  };
+
+  function setupAutoUpdater() {
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.allowPrerelease = false;
+    autoUpdater.logger = {
+      info: (...a) => debugLog('[Updater]', ...a),
+      warn: (...a) => debugLog('[Updater WARN]', ...a),
+      error: (...a) => debugLog('[Updater ERR]', ...a),
+      debug: () => {}
+    };
+
+    autoUpdater.on('checking-for-update', () => {
+      appUpdateState.status = 'checking';
+      appUpdateState.error = null;
+    });
+
+    autoUpdater.on('update-available', (info) => {
+      appUpdateState.status = 'downloading';
+      appUpdateState.latestVersion = info?.version || null;
+      appUpdateState.progressPercent = 0;
+      appUpdateState.error = null;
+    });
+
+    autoUpdater.on('update-not-available', () => {
+      appUpdateState.status = 'up-to-date';
+      appUpdateState.progressPercent = 0;
+      appUpdateState.error = null;
+    });
+
+    autoUpdater.on('download-progress', (p) => {
+      appUpdateState.status = 'downloading';
+      appUpdateState.progressPercent = Number(p?.percent || 0);
+    });
+
+    autoUpdater.on('update-downloaded', (info) => {
+      appUpdateState.status = 'downloaded';
+      appUpdateState.latestVersion = info?.version || appUpdateState.latestVersion;
+      appUpdateState.progressPercent = 100;
+      appUpdateState.error = null;
+      updateTrayMenu();
+    });
+
+    autoUpdater.on('error', (err) => {
+      appUpdateState.status = 'error';
+      appUpdateState.error = err?.message || 'Update check failed';
+    });
+  }
+
+  async function checkForAppUpdates() {
+    if (!app.isPackaged) {
+      appUpdateState.status = 'dev';
+      return { ...appUpdateState };
+    }
+    if (appUpdateState.status === 'checking' || appUpdateState.status === 'downloading') {
+      return { ...appUpdateState };
+    }
+    try {
+      await autoUpdater.checkForUpdates();
+    } catch (err) {
+      appUpdateState.status = 'error';
+      appUpdateState.error = err?.message || 'Update check failed';
+    }
+    return { ...appUpdateState };
+  }
+
+  function installDownloadedUpdate() {
+    if (!app.isPackaged || appUpdateState.status !== 'downloaded') {
+      return { ok: false, ...appUpdateState };
+    }
+    isQuitting = true;
+    if (sparePromptWin && !sparePromptWin.isDestroyed()) {
+      try { sparePromptWin.destroy(); } catch {}
+    }
+    setImmediate(() => {
+      try {
+        autoUpdater.quitAndInstall(false, true);
+      } catch (err) {
+        debugLog('[Updater] quitAndInstall failed:', err.message);
+      }
+    });
+    return { ok: true };
+  }
 
   function findTorrentArg(argv = []) {
     for (const arg of argv) {
@@ -123,6 +227,11 @@ if (!gotTheLock) {
         onSettingsChanged: (settings) => {
           syncStartupRegistration(settings);
         },
+        getAppUpdateState: () => ({ ...appUpdateState }),
+        onAppUpdateAction: async (action) => {
+          if (action === 'install') return installDownloadedUpdate();
+          return checkForAppUpdates();
+        },
         onAction: (action, targetPath) => {
           try {
             debugLog('onAction called:', action, targetPath);
@@ -197,6 +306,7 @@ if (!gotTheLock) {
   }
 
   function getStartupExecutable() {
+    if (app.isPackaged) return process.execPath;
     const customExe = path.join(__dirname, 'node_modules', 'electron', 'dist', 'MDM.exe');
     if (fs.existsSync(customExe)) return customExe;
     return process.execPath;
@@ -206,12 +316,15 @@ if (!gotTheLock) {
     if (!settings) return;
     const enabled = settings.launchAtStartup !== false;
     const startHidden = settings.startMinimizedAtStartup !== false;
+    const launchArgs = app.isPackaged
+      ? (startHidden ? ['--hidden'] : [])
+      : (startHidden ? [__dirname, '--hidden'] : [__dirname]);
     try {
       app.setLoginItemSettings({
         openAtLogin: enabled,
         openAsHidden: enabled && startHidden,
         path: getStartupExecutable(),
-        args: startHidden ? [__dirname, '--hidden'] : [__dirname]
+        args: launchArgs
       });
       debugLog('Synced login item settings:', JSON.stringify({ enabled, startHidden }));
     } catch (err) {
@@ -233,7 +346,7 @@ if (!gotTheLock) {
   function createWindow(options = {}) {
     const shouldShow = options.show !== false;
     debugLog('createWindow called, show:', shouldShow);
-    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    const iconPath = getAssetPath('icon.png');
 
     const isLight = appLedger && appLedger.getSettings().theme === 'light';
     mainWindow = new BrowserWindow({
@@ -280,7 +393,7 @@ if (!gotTheLock) {
   }
 
   function createPromptBrowserWindow(isDup = false) {
-    const iconPath = path.join(__dirname, 'assets', 'icon.png');
+    const iconPath = getAssetPath('icon.png');
     const isLight = appLedger && appLedger.getSettings().theme === 'light';
     return new BrowserWindow({
       width: isDup ? 520 : 590,
@@ -359,38 +472,54 @@ if (!gotTheLock) {
     setTimeout(() => prewarmPromptWindow(), 300);
   }
 
+  function updateTrayMenu() {
+    if (!tray) return;
+    const template = [
+      {
+        label: 'Open MDM',
+        click: () => {
+          showAndFocusWindow();
+        }
+      },
+      {
+        label: 'Open MDM Downloads Folder',
+        click: () => {
+          const mdmDir = path.join(os.homedir(), 'Downloads', 'MDM');
+          shell.openPath(mdmDir);
+        }
+      },
+      appUpdateState.status === 'downloaded'
+        ? {
+            label: `Restart & Update (v${appUpdateState.latestVersion || 'new'})`,
+            click: () => {
+              installDownloadedUpdate();
+            }
+          }
+        : {
+            label: 'Check for Updates',
+            click: () => {
+              checkForAppUpdates();
+            }
+          },
+      { type: 'separator' },
+      {
+        label: 'Quit MDM',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        }
+      }
+    ];
+    tray.setContextMenu(Menu.buildFromTemplate(template));
+  }
+
   // 3. Create System Tray Icon
   function createTray() {
     try {
-      const iconPath = path.join(__dirname, 'assets', 'icon.png');
+      const iconPath = getAssetPath('icon.png');
       tray = new Tray(iconPath);
       tray.setToolTip('MDM - Modern Download Manager');
-
-      const contextMenu = Menu.buildFromTemplate([
-        {
-          label: 'Open MDM',
-          click: () => {
-            showAndFocusWindow();
-          }
-        },
-        {
-          label: 'Open MDM Downloads Folder',
-          click: () => {
-            const mdmDir = path.join(os.homedir(), 'Downloads', 'MDM');
-            shell.openPath(mdmDir);
-          }
-        },
-        { type: 'separator' },
-        {
-          label: 'Quit MDM',
-          click: () => {
-            isQuitting = true;
-            app.quit();
-          }
-        }
-      ]);
-
-      tray.setContextMenu(contextMenu);
+      updateTrayMenu();
       tray.on('click', () => {
         showAndFocusWindow();
       });
@@ -405,6 +534,7 @@ if (!gotTheLock) {
   app.whenReady().then(async () => {
     debugLog('app.whenReady fired!');
     const startHidden = isHiddenStartupLaunch();
+    setupAutoUpdater();
     await startCoreDaemon();
     if (appLedger) {
       syncStartupRegistration(appLedger.getSettings());
@@ -412,6 +542,11 @@ if (!gotTheLock) {
     createTray();
     createWindow({ show: !startHidden });
     setTimeout(() => prewarmPromptWindow(), 600);
+
+    if (app.isPackaged) {
+      setTimeout(() => checkForAppUpdates(), 5000);
+      updateTimer = setInterval(() => checkForAppUpdates(), 6 * 60 * 60 * 1000);
+    }
 
     const startupTorrent = findTorrentArg(process.argv);
     if (startupTorrent && rpcServerObj && typeof rpcServerObj.handleExternalInput === 'function') {
@@ -425,6 +560,10 @@ if (!gotTheLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    if (updateTimer) {
+      clearInterval(updateTimer);
+      updateTimer = null;
+    }
     if (sparePromptWin && !sparePromptWin.isDestroyed()) {
       try { sparePromptWin.destroy(); } catch {}
     }
