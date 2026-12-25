@@ -18,12 +18,14 @@ export class StreamExtractorTask extends EventEmitter {
    * @param {string} [options.format] - 'best', '1080p', '720p', '480p', 'audio'
    * @param {import('../ledger/database.js').DownloadLedger} options.ledger
    */
-  constructor({ url, title = '', format = 'best', referrer = '', destinationPath = '', category = '', ledger }) {
+  constructor({ url, title = '', format = 'best', referrer = '', cookie = '', userAgent = '', destinationPath = '', category = '', ledger }) {
     super();
     this.url = url;
     this.title = title;
     this.format = format;
     this.referrer = referrer;
+    this.cookie = cookie;
+    this.userAgent = userAgent;
     this.ledger = ledger;
     this.destinationPath = destinationPath || '';
     this.category = category || (format === 'audio' ? 'Music' : 'Video');
@@ -187,7 +189,7 @@ export class StreamExtractorTask extends EventEmitter {
         '--http-chunk-size', '10M',
         '--buffer-size', '16K',
         '--hls-use-mpegts',
-        '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        '--user-agent', this.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         '--add-header', 'Accept:*/*',
         '--add-header', 'Accept-Language:en-US,en;q=0.9',
         '--add-header', 'Sec-Ch-Ua:"Chromium";v="131", "Not_A Brand";v="24"',
@@ -198,6 +200,9 @@ export class StreamExtractorTask extends EventEmitter {
 
       if (this.referrer) {
         args.push('--referer', this.referrer);
+      }
+      if (this.cookie) {
+        args.push('--add-header', `Cookie:${this.cookie}`);
       }
 
       const resMatch = (this.format || '').match(/(\d+)p?/);

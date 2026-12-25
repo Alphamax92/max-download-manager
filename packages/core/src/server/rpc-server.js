@@ -139,23 +139,64 @@ export class RpcServer {
     }
   }
 
-  _extractFilename(url, providedFilename, title) {
+  _extractFilename(url, providedFilename, title, mime = '') {
+    let candidate = '';
     if (providedFilename && providedFilename.trim()) {
-      return path.basename(providedFilename.trim());
+      candidate = path.basename(providedFilename.trim()).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    } else if (title && title.trim()) {
+      candidate = title.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    } else {
+      try {
+        const parsed = new URL(url);
+        const dload = parsed.searchParams.get('dload') || parsed.searchParams.get('filename');
+        if (dload) {
+          candidate = path.basename(decodeURIComponent(dload).trim()).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+        } else {
+          const segments = parsed.pathname.split('/').filter(Boolean);
+          let name = segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : 'download.bin';
+          if (name.includes('?')) name = name.split('?')[0];
+          candidate = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'download.bin';
+        }
+      } catch {
+        candidate = 'download.bin';
+      }
     }
-    if (title && title.trim()) {
-      const clean = title.trim().replace(/[\\/:*?"<>|]/g, '_');
-      return clean.includes('.') ? clean : `${clean}.mp4`;
+
+    // Ensure valid file extension when Chrome/URL title truncation (e.g. unescaped '#' in filename) stripped '.mp4'
+    const hasKnownExt = /\.[a-z0-9]{2,6}$/i.test(candidate);
+    if (!hasKnownExt) {
+      let inferredExt = '';
+      try {
+        const parsed = new URL(url);
+        const dload = parsed.searchParams.get('dload') || parsed.searchParams.get('filename') || '';
+        const dExt = dload.match(/\.([a-z0-9]{2,6})$/i);
+        if (dExt) {
+          inferredExt = `.${dExt[1].toLowerCase()}`;
+        } else {
+          const cleanPath = parsed.pathname.replace(/\/+$/, '');
+          const pExt = cleanPath.match(/\.([a-z0-9]{2,6})$/i);
+          if (pExt) inferredExt = `.${pExt[1].toLowerCase()}`;
+        }
+      } catch {}
+
+      if (!inferredExt && mime) {
+        const m = String(mime).toLowerCase();
+        if (m.includes('video/mp4')) inferredExt = '.mp4';
+        else if (m.includes('video/webm')) inferredExt = '.webm';
+        else if (m.includes('matroska')) inferredExt = '.mkv';
+        else if (m.includes('quicktime')) inferredExt = '.mov';
+        else if (m.includes('video/mp2t') || m.includes('mpegurl')) inferredExt = '.ts';
+        else if (m.includes('audio/mpeg')) inferredExt = '.mp3';
+      }
+
+      if (inferredExt) {
+        candidate = `${candidate}${inferredExt}`;
+      } else if (title && title.trim() && !providedFilename) {
+        candidate = `${candidate}.mp4`;
+      }
     }
-    try {
-      const parsed = new URL(url);
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      let name = segments.length > 0 ? decodeURIComponent(segments[segments.length - 1]) : 'download.bin';
-      if (name.includes('?')) name = name.split('?')[0];
-      return name || 'download.bin';
-    } catch {
-      return 'download.bin';
-    }
+
+    return candidate || 'download.bin';
   }
 
   _isStreamingTarget(url, mime = '') {
@@ -171,12 +212,13 @@ export class RpcServer {
     } catch {
       pathname = url.split('?')[0].split('#')[0].toLowerCase();
     }
+    pathname = pathname.replace(/\/+$/, '');
 
     if (/\.(m3u8|mpd)$/i.test(pathname)) {
       return true;
     }
 
-    // Direct CDN media/binary files (e.g. vid-s1-n50-fr-cdn.eporner.com/.../file.mp4) must
+    // Direct CDN media/binary files (including URLs ending in '.mp4/?token=...') must
     // go through multi-connection HTTP range DownloadTask, never single-stream yt-dlp.
     if (
       /\.(mp4|m4v|webm|mkv|mov|avi|flv|wmv|ts|m4a|mp3|aac|ogg|wav|flac|zip|rar|7z|tar|gz|iso|exe|msi|apk|pdf|bin)$/i.test(pathname) ||
@@ -346,7 +388,7 @@ export class RpcServer {
     });
   }
 
-  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
+  _launchDownloadTask({ url, filename, title = '', format = 'best', referrer = '', cookie = '', userAgent = '', mime = '', category = '', destinationPath = '', description = null, connections = null, startPaused = false, force = true, preflightResult = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
     const settings = this.ledger.getSettings();
     const isTorrent = this._isTorrentRequest({ url, filename, mime, isTorrent: forceTorrent, torrentBase64, preflightResult });
     const resolvedTorrentBase64 = torrentBase64 || (preflightResult && preflightResult.torrentBase64) || null;
@@ -382,18 +424,24 @@ export class RpcServer {
         title: title || filename.replace(/\.[^.]+$/, ''),
         format: format || settings.defaultVideoQuality || 'best',
         referrer: referrer || '',
+        cookie: cookie || '',
+        userAgent: userAgent || '',
         destinationPath: resolvedDest,
         category: resolvedCategory,
         ledger: this.ledger
       });
     } else {
+      const reqHeaders = {};
+      if (referrer) reqHeaders.Referer = referrer;
+      if (cookie) reqHeaders.Cookie = cookie;
+      if (userAgent) reqHeaders['User-Agent'] = userAgent;
       task = new DownloadTask({
         url,
         destinationPath: resolvedDest,
         ledger: this.ledger,
         preflight: this.preflight,
         maxConnections: connections || settings.maxConnections || 8,
-        headers: referrer ? { Referer: referrer } : {},
+        headers: reqHeaders,
         limiter: this.limiter,
         category: resolvedCategory,
         description,
@@ -501,7 +549,7 @@ export class RpcServer {
     }
   }
 
-  async _createDownloadPrompt({ url, filename, title = '', format = 'best', referrer = '', mime = '', isStreaming = false, connections = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
+  async _createDownloadPrompt({ url, filename, title = '', format = 'best', referrer = '', cookie = '', userAgent = '', mime = '', isStreaming = false, connections = null, isTorrent: forceTorrent = false, torrentBase64 = null }) {
     const settings = this.ledger.getSettings();
     let isTorrent = this._isTorrentRequest({ url, filename, mime, isTorrent: forceTorrent, torrentBase64 });
     const displayName = isTorrent ? (filename || title || 'Torrent Download').replace(/\.torrent$/i, '') : filename;
@@ -520,6 +568,8 @@ export class RpcServer {
       fileSize: null,
       format,
       referrer,
+      cookie,
+      userAgent,
       mime,
       isStreaming,
       isTorrent,
@@ -556,8 +606,12 @@ export class RpcServer {
         } catch {}
       }
 
+      const probeHeaders = {};
+      if (referrer) probeHeaders.Referer = referrer;
+      if (cookie) probeHeaders.Cookie = cookie;
+      if (userAgent) probeHeaders['User-Agent'] = userAgent;
       const probeTargetPromise = this.preflight.probe(url, {
-        headers: referrer ? { Referer: referrer } : {},
+        headers: probeHeaders,
         torrentBase64: torrentBase64 || null
       })
         .then((probe) => {
@@ -649,7 +703,7 @@ export class RpcServer {
             }
           }
           const settings = this.ledger.getSettings();
-          const rawFilename = this._extractFilename(body.url, body.filename, body.title);
+          const rawFilename = this._extractFilename(body.url, body.filename, body.title, body.mime || '');
           const isTorrent = this._isTorrentRequest({
             url: body.url,
             filename: rawFilename,
@@ -666,6 +720,8 @@ export class RpcServer {
               title: body.title || (rawFilename !== 'download.bin' ? rawFilename.replace(/\.[^.]+$/, '') : ''),
               format: body.format || settings.defaultVideoQuality || 'best',
               referrer: body.referrer || '',
+              cookie: body.cookie || '',
+              userAgent: body.userAgent || '',
               mime: body.mime || '',
               isStreaming: isStreamingSite,
               isTorrent,
@@ -677,8 +733,12 @@ export class RpcServer {
 
           let cachedProbe = null;
           if ((settings.duplicateCheck !== false || isTorrent) && body.force !== true && this.onDownloadPrompt) {
+            const probeHeaders = {};
+            if (body.referrer) probeHeaders.Referer = body.referrer;
+            if (body.cookie) probeHeaders.Cookie = body.cookie;
+            if (body.userAgent) probeHeaders['User-Agent'] = body.userAgent;
             const probe = await this.preflight.probe(body.url, {
-              headers: body.referrer ? { Referer: body.referrer } : {},
+              headers: probeHeaders,
               torrentBase64: body.torrentBase64 || null
             }).catch(() => null);
             cachedProbe = probe;
@@ -689,6 +749,8 @@ export class RpcServer {
                 title: body.title || '',
                 format: body.format || 'best',
                 referrer: body.referrer || '',
+                cookie: body.cookie || '',
+                userAgent: body.userAgent || '',
                 mime: body.mime || '',
                 isStreaming: isStreamingSite,
                 isTorrent: isTorrent || Boolean(probe.isTorrent),
@@ -705,6 +767,8 @@ export class RpcServer {
             title: body.title || (rawFilename !== 'download.bin' ? rawFilename.replace(/\.[^.]+$/, '') : ''),
             format: body.format || settings.defaultVideoQuality || 'best',
             referrer: body.referrer || '',
+            cookie: body.cookie || '',
+            userAgent: body.userAgent || '',
             mime: body.mime || '',
             isTorrent,
             torrentBase64: body.torrentBase64 || null,
@@ -735,7 +799,7 @@ export class RpcServer {
             }
           }
           const settings = this.ledger.getSettings();
-          const rawFilename = this._extractFilename(body.url, body.filename, body.title);
+          const rawFilename = this._extractFilename(body.url, body.filename, body.title, body.mime || '');
           const chosenFormat = body.format || settings.defaultVideoQuality || 'best';
           const isStreaming = this._isStreamingTarget(body.url, body.mime || '');
 
@@ -746,6 +810,9 @@ export class RpcServer {
               title: body.title || '',
               format: chosenFormat,
               referrer: body.referrer || '',
+              cookie: body.cookie || '',
+              userAgent: body.userAgent || '',
+              mime: body.mime || '',
               isStreaming
             });
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -758,6 +825,9 @@ export class RpcServer {
             title: body.title || '',
             format: chosenFormat,
             referrer: body.referrer || '',
+            cookie: body.cookie || '',
+            userAgent: body.userAgent || '',
+            mime: body.mime || '',
             force: true
           });
 
@@ -911,6 +981,8 @@ export class RpcServer {
             title: promptObj.title || finalFilename.replace(/\.[^.]+$/, ''),
             format: promptObj.format || 'best',
             referrer: promptObj.referrer || '',
+            cookie: promptObj.cookie || '',
+            userAgent: promptObj.userAgent || '',
             mime: promptObj.mime || '',
             category: finalCategory,
             destinationPath: finalDest,

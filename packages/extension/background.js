@@ -80,6 +80,7 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
       } catch {}
     }
 
+    const cookie = await getCookiesHeaderForUrl(url, downloadItem.referrer || '');
     const res = await fetch(`${MDM_API_BASE}/api/intercept`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -87,6 +88,8 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
         url,
         filename: cleanName,
         referrer: downloadItem.referrer || '',
+        cookie,
+        userAgent: navigator.userAgent || '',
         mime: downloadItem.mime || '',
         isTorrent: isTorrentDownload,
         torrentBase64
@@ -119,6 +122,34 @@ const tabMediaStreams = new Map();
 const tabTitles = new Map();
 const tabOrigins = new Map();
 const tabUrls = new Map();
+
+async function getCookiesHeaderForUrl(targetUrl, fallbackUrl = '') {
+  if (typeof chrome === 'undefined' || !chrome.cookies || !chrome.cookies.getAll) return '';
+  try {
+    const readCookies = (u) => new Promise((resolve) => {
+      if (!u || !/^https?:\/\//i.test(u)) return resolve([]);
+      try {
+        chrome.cookies.getAll({ url: u }, (list) => {
+          if (chrome.runtime?.lastError || !Array.isArray(list)) return resolve([]);
+          resolve(list);
+        });
+      } catch {
+        resolve([]);
+      }
+    });
+
+    const primary = await readCookies(targetUrl);
+    const secondary = (fallbackUrl && fallbackUrl !== targetUrl) ? await readCookies(fallbackUrl) : [];
+    const seen = new Map();
+    for (const c of [...secondary, ...primary]) {
+      if (c && c.name) seen.set(c.name, c.value || '');
+    }
+    if (seen.size === 0) return '';
+    return Array.from(seen.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+  } catch {
+    return '';
+  }
+}
 
 function notifyRefreshMatch(tabId, candidateUrl, rawFilename = '') {
   if (!candidateUrl || candidateUrl.startsWith('http://127.0.0.1:8765')) return;
@@ -213,7 +244,7 @@ if (typeof chrome !== 'undefined' && chrome.webRequest && chrome.webRequest.onHe
         const contentType = ctHeader && ctHeader.value ? ctHeader.value.toLowerCase() : '';
         const contentLength = clHeader && clHeader.value ? parseInt(clHeader.value, 10) : 0;
 
-        const isMediaUrl = /\.(mp4|webm|m3u8|ts|mkv|mov|avi)(\?.*)?$/i.test(url);
+        const isMediaUrl = /\.(mp4|webm|m3u8|ts|mkv|mov|avi)\/?(\?.*)?$/i.test(url);
         const isMediaMime = contentType.includes('video/') ||
                             contentType.includes('application/x-mpegurl') ||
                             contentType.includes('application/vnd.apple.mpegurl') ||
@@ -515,17 +546,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'CAPTURE_VIDEO_STREAM' || message.type === 'CAPTURE_VIDEO_URL') {
     const targetUrl = message.url || message.videoUrl;
     const finalTitle = cleanTitle(message.title || (tabId ? tabTitles.get(tabId) : '') || (sender.tab ? sender.tab.title : ''));
+    const tabUrl = sender.tab ? sender.tab.url : '';
 
-    fetch(`${MDM_API_BASE}/api/video-stream`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url: targetUrl,
-        title: finalTitle,
-        format: message.format || 'best',
-        referrer: sender.tab ? sender.tab.url : ''
-      })
-    }).then(res => res.json()).then(sendResponse).catch(err => sendResponse({ error: err.message }));
+    getCookiesHeaderForUrl(targetUrl, tabUrl).then((cookie) =>
+      fetch(`${MDM_API_BASE}/api/video-stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          title: finalTitle,
+          format: message.format || 'best',
+          referrer: tabUrl,
+          cookie,
+          userAgent: navigator.userAgent || ''
+        })
+      }).then(res => res.json())
+    ).then(sendResponse).catch(err => sendResponse({ error: err.message }));
     return true;
   }
 });
@@ -559,16 +595,20 @@ try {
           return;
         }
 
-        fetch(`${MDM_API_BASE}/api/intercept`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: targetUrl,
-            referrer: tab ? tab.url : '',
-            filename: '',
-            isTorrent: /\.torrent(\?.*)?$/i.test(targetUrl)
+        getCookiesHeaderForUrl(targetUrl, tab ? tab.url : '').then((cookie) =>
+          fetch(`${MDM_API_BASE}/api/intercept`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: targetUrl,
+              referrer: tab ? tab.url : '',
+              cookie,
+              userAgent: navigator.userAgent || '',
+              filename: '',
+              isTorrent: /\.torrent(\?.*)?$/i.test(targetUrl)
+            })
           })
-        }).catch(console.error);
+        ).catch(console.error);
       });
     }
   }

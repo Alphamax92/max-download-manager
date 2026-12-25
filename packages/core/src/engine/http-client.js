@@ -584,15 +584,17 @@ export class DownloadTask extends EventEmitter {
           }
         }
 
-        const isPermanentHttp = /HTTP (401|403|404|410|416)\b/.test(err.message || '');
-        const maxRetries = isPermanentHttp ? 2 : 12;
+        const isImmediateAbort = /Link expired or file changed|HTTP 416\b/i.test(err.message || '');
+        const isPermanentHttp = isImmediateAbort || /HTTP (401|403|404|410)\b/.test(err.message || '');
+        const maxRetries = isImmediateAbort ? 1 : (isPermanentHttp ? 2 : 12);
 
         if (consecutiveErrors >= maxRetries) {
           if (this._workersActive > 1 && !isPermanentHttp) {
             console.warn(`[MDM] Worker ${workerId} stepping back (${err.message}); ${this._workersActive - 1} workers still running`);
             break;
           }
-          const stallErr = new Error(`Download stalled: ${err.message}`);
+          const stallMsg = isImmediateAbort ? err.message : `Download stalled: ${err.message}`;
+          const stallErr = new Error(stallMsg);
           this.pause({ isError: true, errorMessage: stallErr.message });
           this.emit('error', stallErr);
           break;
@@ -719,7 +721,30 @@ export class DownloadTask extends EventEmitter {
 
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
+        if (res.statusCode === 416) {
+          throw new Error('HTTP 416 (link expired or range rejected) — use Refresh Address to resume');
+        }
+        if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 410) {
+          throw new Error(`HTTP ${res.statusCode} (access denied or expired link) — use Refresh Address or reload source page`);
+        }
         throw new Error(`HTTP ${res.statusCode} downloading range ${rangeHeader}`);
+      }
+
+      // Guard against CDNs serving a small expired-link placeholder video instead of the original file
+      if (this.totalSize > 1) {
+        const cr = res.headers['content-range'];
+        let remoteTotal = 0;
+        if (cr) {
+          const match = String(cr).match(/\/(\d+)/);
+          if (match) remoteTotal = parseInt(match[1], 10);
+        } else if (res.statusCode === 200 && res.headers['content-length']) {
+          remoteTotal = parseInt(String(res.headers['content-length']), 10);
+        }
+        if (remoteTotal > 0 && remoteTotal !== this.totalSize) {
+          try { res.destroy(); } catch {}
+          try { req.destroy(); } catch {}
+          throw new Error(`Link expired or file changed on server (expected ${this.totalSize} B, got ${remoteTotal} B) — use Refresh Address`);
+        }
       }
 
       if (workerId === 0 && finalUrl && finalUrl !== this.url && !this._resolvedRedirectUrl) {

@@ -8,6 +8,7 @@
     "webRequest",
     "webNavigation",
     "tabs",
+    "cookies",
     "contextMenus",
     "nativeMessaging",
     "storage",
